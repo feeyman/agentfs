@@ -68,13 +68,13 @@ pub async fn handle_exec_command(
         }
     }; // conn is dropped here
 
+    #[cfg(target_os = "linux")]
+    let live = live_path
+        .zip(base_path.clone())
+        .map(|(db, base)| (db, base, agentfs.fs.get_pool()));
     let fs: Arc<Mutex<dyn FileSystem + Send>> = if let Some(base_path) = base_path {
         eprintln!("Using overlay filesystem with base: {}", base_path);
         let hostfs = HostFS::new(&base_path)?;
-        #[cfg(target_os = "linux")]
-        if let Some(path) = live_path {
-            super::live_diff::serve(&path, &base_path, agentfs.fs.get_pool());
-        }
         let overlay = OverlayFS::new(Arc::new(hostfs), agentfs.fs);
         overlay.load().await?; // Load persisted whiteouts and origin mappings
         Arc::new(Mutex::new(overlay)) as Arc<Mutex<dyn FileSystem + Send>>
@@ -109,6 +109,11 @@ pub async fn handle_exec_command(
 
     // Mount the filesystem
     let _mount_handle = mount_fs(fs, mount_opts).await?;
+
+    #[cfg(target_os = "linux")]
+    if let Some((db, base, pool)) = live {
+        super::live_diff::serve(&db, &base, pool, &mountpoint);
+    }
 
     // Run the command with the mountpoint as working directory
     let status = Command::new(&command)

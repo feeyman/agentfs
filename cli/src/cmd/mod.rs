@@ -1,4 +1,6 @@
 pub mod completions;
+#[cfg(target_os = "linux")]
+pub mod content_diff;
 pub mod fs;
 pub mod init;
 #[cfg(target_os = "linux")]

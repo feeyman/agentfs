@@ -6,6 +6,47 @@ use clap_complete::{
 };
 use std::path::{Path, PathBuf};
 
+#[derive(clap::Args, Debug, Default)]
+pub struct ContentOptions {
+    /// List actual content changes, ignoring unchanged copies
+    #[arg(long)]
+    pub content: bool,
+    /// Show old/new sizes in bytes and line counts
+    #[arg(long)]
+    pub stat: bool,
+    /// Show unified text differences
+    #[arg(long)]
+    pub patch: bool,
+    /// Compare consecutive refreshes (default output: patch)
+    #[arg(long, requires = "watch")]
+    pub since_last: bool,
+    /// Include a project-relative file or subtree (repeatable)
+    #[arg(long = "file", value_name = "PATH", value_parser = relative_filter)]
+    pub files: Vec<String>,
+    /// Skip a name or project-relative subtree (repeatable)
+    #[arg(long = "exclude", value_name = "PATH", value_parser = relative_filter)]
+    pub excludes: Vec<String>,
+}
+
+fn relative_filter(value: &str) -> Result<String, String> {
+    let name = value.strip_prefix("./").unwrap_or(value).trim_matches('/');
+    if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err("expected a non-empty overlay path without . or .. components".into());
+    }
+    Ok(name.to_owned())
+}
+
+impl ContentOptions {
+    pub fn enabled(&self) -> bool {
+        self.content
+            || self.stat
+            || self.patch
+            || self.since_last
+            || !self.files.is_empty()
+            || !self.excludes.is_empty()
+    }
+}
+
 /// Mount backend type
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum MountBackend {
@@ -254,6 +295,8 @@ pub enum Command {
     },
     /// Show differences between base filesystem and delta (overlay mode only)
     Diff {
+        #[command(flatten)]
+        comparison: ContentOptions,
         /// Read changes from a running local overlay session (Linux)
         #[arg(long)]
         live: bool,

@@ -185,13 +185,29 @@ fn main() {
             }
         },
         Command::Diff {
+            comparison,
             id_or_path,
             live,
             watch,
             interval,
         } => {
             let rt = get_runtime();
-            let result = if live {
+            let result = if comparison.enabled() {
+                #[cfg(target_os = "linux")]
+                {
+                    rt.block_on(cmd::content_diff::show(
+                        &id_or_path,
+                        live,
+                        watch,
+                        interval.unwrap_or(2),
+                        comparison,
+                    ))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(anyhow::anyhow!("Content diff requires Linux"))
+                }
+            } else if live {
                 #[cfg(target_os = "linux")]
                 {
                     rt.block_on(cmd::live_diff::show(

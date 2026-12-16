@@ -13,7 +13,16 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-type Reply = std::result::Result<(String, String), String>;
+// V2 sends a typed index and the mount location. File bytes are read by
+// the viewer, never via IPC. V1 remains available to fix2 clients.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Index {
+    pub entries: Vec<(String, i64, u32)>,
+    pub deleted: Vec<String>,
+}
+
+type Reply<T> = std::result::Result<T, String>;
+pub(super) type LiveIndex = (String, std::path::PathBuf, Index);
 
 fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -22,18 +31,43 @@ fn uid() -> u32 {
 
 // An abstract Unix socket disappears automatically on exit, including SIGKILL.
 // Use the actual file identity so agent IDs, symlinks and paths are equivalent.
-fn address(db: &str) -> Result<String> {
+pub(super) fn address(db: &str, version: u8) -> Result<String> {
     let meta = std::fs::metadata(db)?;
     Ok(format!(
-        "\0agentfs.diff.v1.{}.{}.{}",
+        "\0agentfs.diff.v{version}.{}.{}.{}",
         uid(),
         meta.dev(),
         meta.ino()
     ))
 }
 
-pub(crate) fn serve(db: &str, base: &str, pool: ConnectionPool) {
-    let bind = || -> Result<_> { Ok(UnixListener::bind(address(db)?)?) };
+pub(crate) fn serve(db: &str, base: &str, pool: ConnectionPool, mount: &std::path::Path) {
+    let root = base.to_owned();
+    listen(db, 1, pool.clone(), move |index| {
+        let entries = index
+            .entries
+            .into_iter()
+            .map(|(path, _, mode)| (path, mode))
+            .collect();
+        (
+            root.clone(),
+            super::fs::format_diff(&root, entries, index.deleted),
+        )
+    });
+    let root = base.to_owned();
+    let mount = mount.to_path_buf();
+    listen(db, 2, pool, move |index| {
+        (root.clone(), mount.clone(), index)
+    });
+}
+
+fn listen<T: serde::Serialize + Send + 'static>(
+    db: &str,
+    version: u8,
+    pool: ConnectionPool,
+    format: impl Fn(Index) -> T + Send + 'static,
+) {
+    let bind = || -> Result<_> { Ok(UnixListener::bind(address(db, version)?)?) };
     let listener = match bind() {
         Ok(listener) => listener,
         Err(err) => {
@@ -41,16 +75,15 @@ pub(crate) fn serve(db: &str, base: &str, pool: ConnectionPool) {
             return;
         }
     };
-    let base = base.to_owned();
     tokio::spawn(async move {
         // One snapshot per connection, no input or SQL from clients.
         while let Ok((mut stream, _)) = listener.accept().await {
             if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid()) {
                 continue;
             }
-            let reply: Reply = snapshot(&pool, &base)
+            let reply: Reply<T> = snapshot(&pool)
                 .await
-                .map(|text| (base.clone(), text))
+                .map(&format)
                 .map_err(|err| format!("{err:#}"));
             if let Ok(bytes) = serde_json::to_vec(&reply) {
                 let _ = timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
@@ -61,7 +94,7 @@ pub(crate) fn serve(db: &str, base: &str, pool: ConnectionPool) {
 
 // Collect only delta metadata in a single statement. Return the sole connection
 // before walking paths, checking base files or waiting for a client.
-async fn snapshot(pool: &ConnectionPool, base: &str) -> Result<String> {
+pub(super) async fn snapshot(pool: &ConnectionPool) -> Result<Index> {
     let mut children: HashMap<i64, Vec<(String, i64, u32)>> = HashMap::new();
     let mut deleted = Vec::new();
     {
@@ -97,14 +130,14 @@ async fn snapshot(pool: &ConnectionPool, base: &str) -> Result<String> {
                 if mode & S_IFMT == S_IFDIR {
                     pending.push((ino, path.clone()));
                 }
-                entries.push((path, mode));
+                entries.push((path, ino, mode));
             }
         }
     }
-    Ok(super::fs::format_diff(base, entries, deleted))
+    Ok(Index { entries, deleted })
 }
 
-async fn fetch(addr: &str) -> Result<Option<(String, String)>> {
+pub(super) async fn fetch<T: serde::de::DeserializeOwned>(addr: &str) -> Result<Option<T>> {
     let mut stream = match UnixStream::connect(addr).await {
         Ok(stream) => stream,
         Err(e)
@@ -123,18 +156,19 @@ async fn fetch(addr: &str) -> Result<Option<(String, String)>> {
     );
     let mut data = Vec::new();
     stream.read_to_end(&mut data).await?;
-    let reply: Reply = serde_json::from_slice(&data).context("Interrupted live diff response")?;
+    let reply: Reply<T> =
+        serde_json::from_slice(&data).context("Interrupted live diff response")?;
     Ok(Some(reply.map_err(anyhow::Error::msg)?))
 }
 
 pub async fn show(id: &str, watch: bool, seconds: u64) -> Result<()> {
     let db = AgentFSOptions::resolve(id)?.db_path()?;
-    let addr = address(&db)?;
+    let addr = address(&db, 1)?;
     let terminal = watch && io::stdout().is_terminal();
     let mut last = None;
     loop {
         let result = tokio::select! {
-            result = timeout(Duration::from_secs(40), fetch(&addr)) => result.context("Live diff timed out")??,
+            result = timeout(Duration::from_secs(40), fetch::<(String, String)>(&addr)) => result.context("Live diff timed out")??,
             _ = tokio::signal::ctrl_c(), if watch => return Ok(()),
         };
         let Some((base, text)) = result else {
@@ -142,7 +176,7 @@ pub async fn show(id: &str, watch: bool, seconds: u64) -> Result<()> {
                 eprintln!("Live session ended.");
                 return Ok(());
             }
-            bail!("No live overlay session for {db}. Start exec or mount with fix2 as the same user, or use 'agentfs diff' after closing the session.");
+            bail!("No live overlay session for {db}. Start exec or mount with fix2 or newer as the same user, or use 'agentfs diff' after closing the session.");
         };
         if terminal {
             print!("\x1b[2J\x1b[H");

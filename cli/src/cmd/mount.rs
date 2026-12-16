@@ -133,6 +133,7 @@ fn mount_fuse(args: MountArgs) -> Result<()> {
     };
 
     let id_or_path = args.id_or_path.clone();
+    let live_mount = mountpoint.clone();
     let mount = move || {
         let rt = crate::get_runtime();
         let live_path = opts.db_path()?;
@@ -173,7 +174,7 @@ fn mount_fuse(args: MountArgs) -> Result<()> {
                 eprintln!("Using overlay filesystem with base: {}", base_path);
                 let hostfs = HostFS::new(&base_path)?;
                 let hostfs = hostfs.with_fuse_mountpoint(mountpoint_ino);
-                super::live_diff::serve(&live_path, &base_path, agentfs.fs.get_pool());
+                super::live_diff::serve(&live_path, &base_path, agentfs.fs.get_pool(), &live_mount);
                 let overlay = OverlayFS::new(Arc::new(hostfs), agentfs.fs);
                 overlay.load().await?; // Load persisted whiteouts and origin mappings
                 Ok::<Arc<dyn FileSystem>, anyhow::Error>(Arc::new(overlay))

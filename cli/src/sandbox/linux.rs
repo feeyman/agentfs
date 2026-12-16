@@ -221,7 +221,7 @@ pub async fn run_cmd(
         .context("Failed to initialize overlay")?;
 
     if enable_live_diff {
-        crate::cmd::live_diff::serve(db_path_str, cwd_str, pool);
+        crate::cmd::live_diff::serve(db_path_str, cwd_str, pool, &session.fuse_mountpoint);
     }
 
     // Write the base path to a file for session joining

@@ -1,6 +1,6 @@
 [package]
 name = "agentfs"
-version = "0.6.4-pr349-cf78732-fix2"
+version = "0.6.4-pr349-cf78732-fix3"
 edition = "2021"
 repository = "https://github.com/tursodatabase/agentfs"
 
@@ -61,6 +61,9 @@ agentfs-sandbox = { path = "../sandbox", optional = true }
 reverie = { git = "https://github.com/facebookexperimental/reverie", optional = true }
 reverie-ptrace = { git = "https://github.com/facebookexperimental/reverie", optional = true }
 reverie-process = { git = "https://github.com/facebookexperimental/reverie", optional = true }
+similar = "2.7"
+sha2 = "0.10"
+rustix = { version = "1.1", features = ["fs"] }
 # Vendored fuser dependencies (pure-Rust FUSE implementation)
 log = "0.4"
 memchr = "2.7"
