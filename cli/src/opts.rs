@@ -254,6 +254,18 @@ pub enum Command {
     },
     /// Show differences between base filesystem and delta (overlay mode only)
     Diff {
+        /// Read changes from a running local overlay session (Linux)
+        #[arg(long)]
+        live: bool,
+
+        /// Refresh the live file list until Ctrl+C or session exit
+        #[arg(long, requires = "live")]
+        watch: bool,
+
+        /// Seconds between refreshes with --watch (default 2)
+        #[arg(long, requires = "watch", value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86400))]
+        interval: Option<u64>,
+
         /// Agent ID or database path
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]
         id_or_path: String,

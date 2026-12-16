@@ -194,6 +194,7 @@ pub async fn run_cmd(
             cipher,
         });
     }
+    let enable_live_diff = options.encryption.is_none();
     let agentfs = AgentFS::open(options)
         .await
         .context("Failed to create delta AgentFS")?;
@@ -208,6 +209,7 @@ pub async fn run_cmd(
     };
 
     let base = Arc::new(hostfs);
+    let pool = agentfs.fs.get_pool();
     let overlay = OverlayFS::new(base, agentfs.fs);
 
     let cwd_str = cwd
@@ -217,6 +219,10 @@ pub async fn run_cmd(
         .init(cwd_str)
         .await
         .context("Failed to initialize overlay")?;
+
+    if enable_live_diff {
+        crate::cmd::live_diff::serve(db_path_str, cwd_str, pool);
+    }
 
     // Write the base path to a file for session joining
     std::fs::write(&session.base_path_file, cwd_str)

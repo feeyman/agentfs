@@ -184,10 +184,32 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Command::Diff { id_or_path } => {
+        Command::Diff {
+            id_or_path,
+            live,
+            watch,
+            interval,
+        } => {
             let rt = get_runtime();
-            if let Err(e) = rt.block_on(cmd::fs::diff_filesystem(id_or_path)) {
-                eprintln!("Error: {}", e);
+            let result = if live {
+                #[cfg(target_os = "linux")]
+                {
+                    rt.block_on(cmd::live_diff::show(
+                        &id_or_path,
+                        watch,
+                        interval.unwrap_or(2),
+                    ))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (watch, interval);
+                    Err(anyhow::anyhow!("Live diff requires Linux"))
+                }
+            } else {
+                rt.block_on(cmd::fs::diff_filesystem(id_or_path))
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e:#}");
                 std::process::exit(1);
             }
         }

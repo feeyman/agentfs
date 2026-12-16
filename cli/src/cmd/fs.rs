@@ -213,31 +213,37 @@ pub async fn diff_filesystem(id_or_path: String) -> AnyhowResult<()> {
 
     eprintln!("Base: {}", base_path);
 
-    // Collect all changes
-    let mut changes: Vec<(ChangeType, char, String)> = Vec::new();
-
-    // Get all paths in delta layer
-    let delta_paths = agent.get_delta_paths().await?;
-
-    // Get all whiteouts (deleted paths)
+    let mut entries = Vec::new();
+    for path in agent.get_delta_paths().await? {
+        let mode = agent.get_file_mode(&path).await?.unwrap_or(0);
+        entries.push((path, mode));
+    }
     let whiteouts = agent.get_whiteouts().await?;
+    print!("{}", format_diff(&base_path, entries, whiteouts));
+    Ok(())
+}
 
-    // Process delta paths - determine if added or modified
-    for path in &delta_paths {
-        let mode = agent.get_file_mode(path).await?.unwrap_or(0);
+pub(super) fn format_diff(
+    base_path: &str,
+    entries: Vec<(String, u32)>,
+    whiteouts: impl IntoIterator<Item = String>,
+) -> String {
+    use std::fmt::Write;
+    let mut changes = Vec::new();
+    for (path, mode) in entries {
         let type_char = file_type_char(mode);
 
-        if path_exists_in_base(&base_path, path) {
+        if path_exists_in_base(base_path, &path) {
             // File exists in both - it was modified (copy-on-write)
-            changes.push((ChangeType::Modified, type_char, path.clone()));
+            changes.push((ChangeType::Modified, type_char, path));
         } else {
             // File only exists in delta - it was added
-            changes.push((ChangeType::Added, type_char, path.clone()));
+            changes.push((ChangeType::Added, type_char, path));
         }
     }
 
     // Process whiteouts (deleted files)
-    for path in &whiteouts {
+    for path in whiteouts {
         // Determine file type from base if possible, otherwise use '?'
         let full_path = format!("{}{}", base_path, path);
         let base_path_obj = std::path::Path::new(&full_path);
@@ -251,22 +257,20 @@ pub async fn diff_filesystem(id_or_path: String) -> AnyhowResult<()> {
             '?'
         };
 
-        changes.push((ChangeType::Deleted, type_char, path.clone()));
+        changes.push((ChangeType::Deleted, type_char, path));
     }
 
     // Sort changes by path for consistent output
     changes.sort_by(|a, b| a.2.cmp(&b.2));
 
-    // Print changes
     if changes.is_empty() {
-        println!("No changes");
-    } else {
-        for (change_type, type_char, path) in changes {
-            println!("{} {} {}", change_type, type_char, path);
-        }
+        return "No changes\n".to_owned();
     }
-
-    Ok(())
+    let mut output = String::new();
+    for (change_type, type_char, path) in changes {
+        writeln!(output, "{change_type} {type_char} {path}").unwrap();
+    }
+    output
 }
 
 #[cfg(test)]

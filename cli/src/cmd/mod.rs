@@ -1,6 +1,8 @@
 pub mod completions;
 pub mod fs;
 pub mod init;
+#[cfg(target_os = "linux")]
+pub mod live_diff;
 pub mod mcp_server;
 pub mod migrate;
 pub mod ps;

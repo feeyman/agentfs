@@ -34,6 +34,13 @@ pub async fn handle_exec_command(
         });
     }
 
+    #[cfg(target_os = "linux")]
+    let live_path = opts
+        .encryption
+        .is_none()
+        .then(|| opts.db_path())
+        .transpose()?;
+
     // Open AgentFS
     let agentfs = open_agentfs(opts).await?;
 
@@ -64,6 +71,10 @@ pub async fn handle_exec_command(
     let fs: Arc<Mutex<dyn FileSystem + Send>> = if let Some(base_path) = base_path {
         eprintln!("Using overlay filesystem with base: {}", base_path);
         let hostfs = HostFS::new(&base_path)?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = live_path {
+            super::live_diff::serve(&path, &base_path, agentfs.fs.get_pool());
+        }
         let overlay = OverlayFS::new(Arc::new(hostfs), agentfs.fs);
         overlay.load().await?; // Load persisted whiteouts and origin mappings
         Arc::new(Mutex::new(overlay)) as Arc<Mutex<dyn FileSystem + Send>>
