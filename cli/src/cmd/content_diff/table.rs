@@ -5,8 +5,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy)]
 pub(super) struct Screen {
-    cols: usize,
-    rows: usize,
+    pub cols: usize,
+    pub rows: usize,
 }
 
 impl Screen {
@@ -50,7 +50,7 @@ fn size(bytes: u64) -> String {
 }
 
 // Preserve the filename and the start of the path when space is tight.
-fn shorten(name: &str, width: usize) -> String {
+pub(super) fn shorten(name: &str, width: usize) -> String {
     if name.width() <= width {
         return name.to_owned();
     }
@@ -108,7 +108,6 @@ pub(super) fn format_table(
     rows: &mut [Row],
     added: usize,
     deleted: usize,
-    since_last: bool,
 ) -> String {
     let count = rows.len();
     // Show root files first, then group nested files by directory.
@@ -172,8 +171,20 @@ pub(super) fn format_table(
         .max(25)
         .min(screen.cols.saturating_sub(fixed));
     let width = fixed + file;
-    if file < 4 || screen.rows < 9 {
-        return format!("{}\n", shorten(&summary, screen.cols));
+    if file < 4 {
+        // Even the smallest viewport must keep every file accessible.
+        let mut out = String::from("S FILE\n------\n");
+        for row in rows {
+            writeln!(
+                out,
+                "{} {}",
+                row.status,
+                shorten(&row.path, screen.cols.saturating_sub(2))
+            )
+            .unwrap();
+        }
+        writeln!(out, "\n{}", shorten(&summary, screen.cols)).unwrap();
+        return out;
     }
     let mut out = String::new();
     let emit = |out: &mut String, [s, path, bytes, a, d]: [&str; 5]| {
@@ -188,14 +199,8 @@ pub(super) fn format_table(
     };
     emit(&mut out, headers);
     writeln!(out, "{}", "-".repeat(width)).unwrap();
-    // Reserve room for the title, column labels, summary and trailing newline.
-    let capacity = screen.rows.saturating_sub(7 + usize::from(since_last));
-    let shown = if count > capacity {
-        capacity.saturating_sub(1)
-    } else {
-        count
-    };
-    for r in rows.iter().take(shown) {
+    // The interactive pager slices this report, keeping the header and totals.
+    for r in rows {
         emit(
             &mut out,
             [
@@ -206,9 +211,6 @@ pub(super) fn format_table(
                 &r.deleted,
             ],
         );
-    }
-    if shown < count {
-        writeln!(out, "… {} more files", count - shown).unwrap();
     }
     writeln!(out, "\n{summary}").unwrap();
     out
@@ -233,7 +235,7 @@ mod tests {
             "Live diff  10:35:44  every 2s  Ctrl+C to stop"
         );
         assert_eq!(
-            format_table(screen, &mut rows, 411, 12, false),
+            format_table(screen, &mut rows, 411, 12),
             "STATUS  FILE                       SIZE       ADDED    DELETED
 --------------------------------------------------------------
 A       .gitignore                 128 B         +8         -0
@@ -260,10 +262,10 @@ A       output/result.txt          512 B        +10         -0
             })
             .collect();
         for cols in [32, 42, 50, 62, 72, 88] {
-            let text = format_table(Screen { cols, rows: 12 }, &mut rows, 395040, 0, false);
+            let text = format_table(Screen { cols, rows: 12 }, &mut rows, 395040, 0);
             assert!(text.lines().all(|line| line.width() <= cols), "{text}");
-            assert!(text.lines().count() <= 9);
-            assert!(text.contains("more files") && text.contains("32 files"));
+            assert_eq!(text.lines().count(), 36);
+            assert!(text.contains("32 files"));
         }
     }
 
@@ -279,7 +281,6 @@ A       output/result.txt          512 B        +10         -0
             &mut rows,
             0,
             0,
-            false,
         );
         assert!(text.contains(&name));
         assert!(text.contains("0 B"));

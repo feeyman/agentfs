@@ -1,6 +1,6 @@
 [package]
 name = "agentfs"
-version = "0.6.4-pr349-cf78732-fix4"
+version = "0.6.4-pr349-cf78732-fix5"
 edition = "2021"
 repository = "https://github.com/tursodatabase/agentfs"
 
@@ -65,7 +65,7 @@ similar = "2.7"
 terminal_size = "0.4"
 unicode-width = "0.2"
 sha2 = "0.10"
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "termios", "process"] }
 # Vendored fuser dependencies (pure-Rust FUSE implementation)
 log = "0.4"
 memchr = "2.7"

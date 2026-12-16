@@ -1,6 +1,7 @@
 //! Content comparison for Linux overlay sessions. Inspect only paths in the
 //! delta index so that reading base-only files does not trigger copy-up.
 mod table;
+mod viewer;
 use super::live_diff::{self, Index, LiveIndex};
 use crate::opts::ContentOptions;
 use agentfs_sdk::{
@@ -232,12 +233,18 @@ fn escaped(path: &str) -> String {
     out
 }
 
+enum Layout {
+    Plain,
+    Terminal,
+    Table(Screen),
+}
+
 fn render(
     base: &File,
     prev: Option<&Frame>,
     current: &Frame,
     opts: &ContentOptions,
-    screen: Option<Screen>,
+    layout: Layout,
 ) -> Result<String> {
     let patch = opts.patch || (opts.since_last && !opts.stat && !opts.content);
     let mut rows = Vec::new();
@@ -309,7 +316,11 @@ fn render(
             }
             if patch {
                 if left != right {
-                    write!(body, "{}", diff.unified_diff().header(&a, &b))?;
+                    if matches!(layout, Layout::Terminal) {
+                        viewer::patch(&mut body, &diff, &a, &b)?;
+                    } else {
+                        write!(body, "{}", diff.unified_diff().header(&a, &b))?;
+                    }
                 } else {
                     writeln!(body, "{status} {kind} /{path} (empty file or type change)")?;
                 }
@@ -323,7 +334,7 @@ fn render(
                 )?;
             }
         }
-        if screen.is_some() {
+        if matches!(layout, Layout::Table(_)) {
             rows.push(Row::new(status, path, now, lines));
         } else if opts.stat {
             let counts = lines.map_or_else(|| "binary/large".into(), |(a, d)| format!("+{a} -{d}"));
@@ -333,14 +344,10 @@ fn render(
             )?;
         }
     }
-    if let Some(screen) = screen.filter(|_| !rows.is_empty()) {
-        return Ok(table::format_table(
-            screen,
-            &mut rows,
-            added,
-            deleted,
-            opts.since_last,
-        ));
+    if let Layout::Table(screen) = layout {
+        if !rows.is_empty() {
+            return Ok(table::format_table(screen, &mut rows, added, deleted));
+        }
     }
     if opts.stat && files > 0 {
         writeln!(
@@ -373,6 +380,8 @@ pub async fn show(
     mut opts: ContentOptions,
 ) -> Result<()> {
     let options = AgentFSOptions::resolve(id)?;
+    let tty = io::stdout().is_terminal();
+    let single = || if tty { Layout::Terminal } else { Layout::Plain };
     if !live {
         let agent = super::init::open_agentfs(options).await?;
         let base = agent
@@ -382,7 +391,8 @@ pub async fn show(
         let index = live_diff::snapshot(&agent.fs.get_pool()).await?;
         let frame = capture(index, Source::Offline(&agent.fs), &opts).await?;
         eprintln!("Using agent: {id}\nBase: {base}");
-        print!("{}", render(&File::open(base)?, None, &frame, &opts, None)?);
+        let report = render(&File::open(base)?, None, &frame, &opts, single())?;
+        viewer::print_report(&report, &opts)?;
         return Ok(());
     }
 
@@ -400,10 +410,12 @@ pub async fn show(
     }
     let db = options.db_path()?;
     let addr = live_diff::address(&db, 2)?;
-    let terminal = watch && io::stdout().is_terminal();
+    if watch && tty {
+        return viewer::watch(&addr, &db, seconds, opts).await;
+    }
     let mut previous = None;
     let mut last_output: Option<String> = None;
-    let mut last_change = None;
+
     loop {
         let frame = tokio::select! {
             result = timeout(Duration::from_secs(40), live_frame(&addr, &opts)) => result.context("Live content diff timed out")??,
@@ -416,7 +428,7 @@ pub async fn show(
             }
             bail!("No live overlay session for {db}. Start exec or mount with fix3 or newer as the same user, or omit --live after exit.");
         };
-        let screen = compact.then(Screen::current);
+
         let text = if opts.since_last && previous.is_none() {
             "Baseline captured. Waiting for changes...\n".to_owned()
         } else {
@@ -425,56 +437,32 @@ pub async fn show(
                 previous.as_ref(),
                 &current,
                 &opts,
-                screen,
+                if compact {
+                    Layout::Table(Screen::current())
+                } else {
+                    single()
+                },
             )?
         };
         if opts.since_last {
             previous = Some(current);
         }
         let idle = text == "No changes\n";
-        if terminal {
-            let now = chrono::Local::now().format("%H:%M:%S").to_string();
-            if let Some(screen) = screen {
-                println!(
-                    "\x1b[2J\x1b[H{}\n",
-                    screen.title(&now, seconds, opts.since_last)
-                );
-            } else {
-                let mode = if opts.since_last {
-                    "since last refresh"
-                } else {
-                    "vs base"
-                };
-                println!("\x1b[2J\x1b[HLive diff ({mode})  {now}  every {seconds}s  Ctrl+C to stop\nDB: {}\nBase: {}\n", escaped(&db), escaped(&base));
-            }
-            if opts.since_last && !idle && last_output.is_some() {
-                last_change = Some(now);
-            }
-            if let Some(when) = &last_change {
-                println!("Last change at {when}");
-            }
-            // Keep the latest patch visible until another change arrives.
-            if !opts.since_last || !idle {
-                last_output = Some(text);
-            }
-            print!("{}", last_output.as_deref().unwrap_or_default());
-        } else {
-            if last_output.is_none() && !compact {
-                eprintln!("Using agent: {id}\nBase: {base}");
-            }
-            let changed = if opts.since_last {
-                !idle
-            } else {
-                last_output.as_ref() != Some(&text)
-            };
-            if changed {
-                if watch && last_output.is_some() {
-                    println!();
-                }
-                print!("{text}");
-            }
-            last_output = Some(text);
+        if last_output.is_none() && !compact {
+            eprintln!("Using agent: {id}\nBase: {base}");
         }
+        let changed = if opts.since_last {
+            !idle
+        } else {
+            last_output.as_ref() != Some(&text)
+        };
+        if changed {
+            if watch && last_output.is_some() {
+                println!();
+            }
+            viewer::print_report(&text, &opts)?;
+        }
+        last_output = Some(text);
         io::stdout().flush()?;
         if !watch {
             return Ok(());

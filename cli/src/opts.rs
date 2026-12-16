@@ -6,20 +6,23 @@ use clap_complete::{
 };
 use std::path::{Path, PathBuf};
 
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default)]
 pub struct ContentOptions {
     /// List actual content changes, ignoring unchanged copies
     #[arg(long)]
     pub content: bool,
-    /// Show size and line counts (compact table with --watch)
+    /// Show size and line counts (with --watch, PgUp/PgDn scroll and p toggles the patch)
     #[arg(long)]
     pub stat: bool,
     /// Include .git and .agentfs in the compact watch table
     #[arg(long, requires_all = ["watch", "stat"], conflicts_with = "patch")]
     pub all: bool,
-    /// Show unified text differences
+    /// Show unified text differences (styled on a terminal, plain when redirected)
     #[arg(long)]
     pub patch: bool,
+    /// Keep deleted text readable without strikethrough on a terminal
+    #[arg(long)]
+    pub no_strike: bool,
     /// Compare consecutive refreshes (default output: patch)
     #[arg(long, requires = "watch")]
     pub since_last: bool,

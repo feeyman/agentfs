@@ -1,6 +1,6 @@
-# AgentFS 0.6.4-pr349-cf78732-fix4 实时统计
+# AgentFS 0.6.4-pr349-cf78732-fix5 实时对比与翻页
 
-适用于 Linux x86_64。实时比较需要在同一台机器上使用同一用户、同一挂载与网络命名空间。两个终端都将 DB 设为同一个 overlay 数据库。已运行的 fix3 会话可直接用 fix4 查看。更早版本的会话请先正常退出，再用新版启动。无需重新初始化数据库。
+适用于 Linux x86_64。实时比较需要在同一台机器上使用同一用户、同一挂载与网络命名空间。两个终端都将 DB 设为同一个 overlay 数据库。已运行的 fix3、fix4 会话可直接用 fix5 查看。更早版本的会话请先正常退出，再用新版启动。无需重新初始化数据库。
 
 ## 启动和监看
 
@@ -38,17 +38,53 @@ agentfs diff --live --content --exclude .git --exclude .agentfs "$DB"
 agentfs diff --stat --patch --exclude .git --exclude .agentfs "$DB"
 ```
 
+## 读懂行数和翻页
+
+`--stat` 每个文件显示一行。表中 `+400` 表示该文件新增 400 行，汇总中的 `400 insertions(+)` 表示当前筛选范围内合计新增 400 行。按 `p` 可从表格切换到所列文件的逐行差异，再按一次返回原位置。单独查看一个文件可用下面的命令。
+
+```bash
+agentfs diff --live --watch --patch --file ceph_health_check.sh "$DB"
+```
+
+在交互终端中，以下按键适用于 `--live --watch` 的内容对比视图，包括 `--stat`、`--patch`、`--content` 和 `--since-last`。不带内容选项的旧版路径列表仍使用原来的显示方式。
+
+| 按键 | 操作 |
+| --- | --- |
+| PgDn 或 f，PgUp 或 b | 下一页、上一页 |
+| ↓ 或 j，↑ 或 k | 下移、上移一行 |
+| Home 或 g，End 或 G | 跳到开头、结尾 |
+| n，N | 在逐行视图中跳到下一个、上一个文件 |
+| p | 在启动视图和另一视图之间切换。统计表切到逐行差异，逐行差异或路径列表切到统计表。保留启动时的筛选条件 |
+| 空格 | 暂停或恢复采样。暂停时可继续翻页，不影响另一终端中的 Codex |
+| q 或 Ctrl+C | 退出监看 |
+
+`Files 1-17/40` 表示当前显示 40 个文件中的前 17 个。表头和汇总固定显示。`Rows 1-21/405` 表示当前显示逐行视图的前 21 个屏幕行，包含文件头、区块头、上下文和长行折行。翻到中间时，标题下方会提示屏幕顶部的文件名。若终端拦截翻页键，请用 `f` 和 `b`。
+
+默认比较原始目录，刷新时保持滚动位置。指定 `--since-last` 后，下一批变动从头显示。阅读长差异时建议先按空格暂停。恢复后会重新采样，期间的多次写入可能合并。暂停期间不会检测会话结束，可随时按 q 退出。
+
+## 逐行显示
+
+交互终端中，`- DEL` 标出旧文件行号，删除正文为红色并加删除线。`+ ADD` 标出新文件行号，新增正文为绿色。未变化的上下文使用新文件行号。删除线需要终端支持 ANSI SGR 9。使用 `--no-strike` 可以保留颜色并关闭删除线。设置 `NO_COLOR=1` 或 `TERM=dumb` 会保留标记并关闭颜色和删除线。
+
+```bash
+agentfs diff --live --watch --stat --no-strike "$DB"
+agentfs diff --live --patch --exclude .git --exclude .agentfs "$DB" > changes.diff
+agentfs diff --live --patch --file ceph_health_check.sh "$DB" | less
+```
+
+单次 `--patch` 在终端也会突出增删行。输出到管道或文件时保留原始统一差异格式，不附加终端样式、行号或分页信息。
+
 ## 紧凑统计表
 
-带 --watch 和 --stat 且未加 --patch 时，显示 STATUS、FILE、SIZE、ADDED 和 DELETED 五列。SIZE 是当前大小，按 1024 换算，删除后显示 0 B。二进制和大文件的行数用短横线表示。只在这个视图里，默认跳过所有层级的 .git 和 .agentfs，保留 .gitignore。可用 --all 或通过 --file 指定内部路径，显式 --exclude 仍优先。
+带 --watch 和 --stat 且未加 --patch 时，显示 STATUS、FILE、SIZE、ADDED 和 DELETED 五列。SIZE 是当前大小，按 1024 换算，删除后显示 0 B。二进制和大文件的行数用短横线表示。从紧凑统计表启动时，默认跳过所有层级的 .git 和 .agentfs，保留 .gitignore。可用 --all 或通过 --file 指定内部路径，显式 --exclude 仍优先。
 
-文件按目录分组，根目录文件排在最前。终端较窄时省略路径中段，行数过多时显示还有多少文件未列出，汇总仍包括全部筛选结果。重定向到文件时保留完整路径和所有记录。查看旧大小和新大小的精确字节数可用单次查询 agentfs diff --live --stat "$DB"。
+文件按目录分组，根目录文件排在最前。终端较窄时省略路径中段，文件过多时可以翻页，汇总仍包括全部筛选结果。重定向到文件时保留完整路径和所有记录。查看旧大小和新大小的精确字节数可用单次查询 agentfs diff --live --stat "$DB"。
 
 ## 输出和筛选
 
 - 普通 diff 和 --live 的默认列表保留 fix2 语义。M 表示原目录中已有的路径出现在增量层，单纯读取文件也可能触发。
 - --content、--stat、--patch、--since-last、--file 或 --exclude 任一选项都会启用内容比较。文件类型、大小、SHA-256 摘要相同的副本会被过滤。只改变权限或时间不计入内容差异。
-- 单次 --stat 或 --stat --patch 输出旧大小和新大小（字节）、文本增删行数和合计。--patch 使用统一差异格式展示文本。--stat 和 --patch 可同时使用。空目录只在列表模式显示。
+- 单次 --stat 或 --stat --patch 输出旧大小和新大小（字节）、文本增删行数和合计。--patch 在终端展示带标记的文本，重定向时使用统一差异格式。--stat 和 --patch 可同时使用。空目录只在列表模式显示。
 - --file 可多次指定文件或子目录。--exclude 可多次指定目录或文件名，排除规则优先。单个名称匹配任意层级的完整路径分量，例如 .git 不会匹配 .gitignore。多级路径从项目根开始匹配。使用实际路径，不展开通配符。
 - A、M、D 分别表示新增、修改、删除。f、d、l 分别表示文件、目录、符号链接。符号链接只比较目标路径文本。
 - 非 UTF-8、含 NUL 或 ESC 的文件、超过 4 MiB 的文件，以及超出单次增量采样 64 MiB 文本预算的文件继续比较摘要和字节大小，标为 binary/large，不展开逐行差异。处理大型目录时建议用 --file 和 --exclude 缩小范围。
@@ -60,5 +96,8 @@ agentfs diff --stat --patch --exclude .git --exclude .agentfs "$DB"
 使用所附脚本可在有 FUSE 环境的 Linux 上运行回归测试。
 
 ```bash
+bash test-watch-pager.sh ./agentfs
+bash test-watch-stat.sh ./agentfs
 bash test-content-diff.sh ./agentfs
+bash test-live-diff.sh ./agentfs
 ```
