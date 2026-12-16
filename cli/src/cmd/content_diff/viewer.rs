@@ -405,6 +405,7 @@ struct Sample {
     before: Option<Arc<Frame>>,
     after: Arc<Frame>,
     time: String,
+    head: Option<git2::Oid>,
 }
 
 impl Sample {
@@ -493,17 +494,21 @@ pub(super) async fn watch(addr: &str, db: &str, seconds: u64, opts: ContentOptio
             }
             _ = sleep_until(next), if !state.paused => {
                 let frame = tokio::select! {
-                    result = timeout(Duration::from_secs(40), live_frame(addr, &opts)) => result.context("Live content diff timed out")??,
+                    result = timeout(Duration::from_secs(40), live_frame(addr, &opts, true)) => result.context("Live content diff timed out")??,
                     _ = interrupt.recv() => break,
                     _ = term.recv() => break,
                     _ = hangup.recv() => break,
                 };
-                let Some((base, current)) = frame else {
+                let Some(super::LiveFrame {base, current, head}) = frame else {
                     if visible.is_some() { eprintln!("\nLive session ended."); break; }
                     bail!("No live overlay session for {db}. Start exec or mount with fix3 or newer as the same user, or omit --live after exit.");
                 };
                 now = chrono::Local::now().format("%H:%M:%S").to_string();
-                let sample = Sample { base: File::open(base)?, before: previous.take(), after: Arc::new(current), time: now.clone() };
+                let (head, before) = match head {
+                    Some((id, frame)) => (Some(id), Some(Arc::new(frame))),
+                    None => (None, previous.take()),
+                };
+                let sample = Sample { base: File::open(base)?, before, after: Arc::new(current), time: now.clone(), head };
                 if opts.since_last { previous = Some(sample.after.clone()); }
                 let (report, table) = sample.report(&opts, state.alternate, screen)?;
                 if !opts.since_last || report != "No changes\n" {
@@ -520,6 +525,11 @@ pub(super) async fn watch(addr: &str, db: &str, seconds: u64, opts: ContentOptio
             page = Page::new(&report, table, screen.cols);
         }
         let mut title = screen.title(&now, seconds, opts.since_last);
+        if let Some(commit) = sample.head {
+            title = format!("Git HEAD {:.8}  {title}", commit.to_string());
+        } else if !opts.since_last {
+            title.push_str("  [base]");
+        }
         if opts.since_last && sample.before.is_some() {
             title.push_str(&format!("  Last change {}", sample.time));
         }

@@ -6,6 +6,12 @@ use clap_complete::{
 };
 use std::path::{Path, PathBuf};
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Against {
+    Base,
+    Head,
+}
+
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct ContentOptions {
     /// List actual content changes, ignoring unchanged copies
@@ -23,6 +29,9 @@ pub struct ContentOptions {
     /// Keep deleted text readable without strikethrough on a terminal
     #[arg(long)]
     pub no_strike: bool,
+    /// Compare with the original directory or live Git HEAD (watch detects repositories created in the overlay)
+    #[arg(long, value_enum, requires = "live", conflicts_with = "since_last")]
+    pub against: Option<Against>,
     /// Compare consecutive refreshes (default output: patch)
     #[arg(long, requires = "watch")]
     pub since_last: bool,
@@ -47,6 +56,7 @@ impl ContentOptions {
         self.content
             || self.stat
             || self.patch
+            || self.against.is_some()
             || self.since_last
             || !self.files.is_empty()
             || !self.excludes.is_empty()

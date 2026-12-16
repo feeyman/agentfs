@@ -1,6 +1,6 @@
-# AgentFS 0.6.4-pr349-cf78732-fix5 实时对比与翻页
+# AgentFS 0.6.4-pr349-cf78732-fix6 实时对比与翻页
 
-适用于 Linux x86_64。实时比较需要在同一台机器上使用同一用户、同一挂载与网络命名空间。两个终端都将 DB 设为同一个 overlay 数据库。已运行的 fix3、fix4 会话可直接用 fix5 查看。更早版本的会话请先正常退出，再用新版启动。无需重新初始化数据库。
+适用于 Linux x86_64。实时比较需要在同一台机器上使用同一用户、同一挂载与网络命名空间。两个终端都将 DB 设为同一个 overlay 数据库。已运行的 fix3、fix4、fix5 会话可直接用 fix6 查看。更早版本的会话请先正常退出，再用新版启动。无需重新初始化数据库。
 
 ## 启动和监看
 
@@ -14,7 +14,7 @@ agentfs exec "$DB" codex
 第二个终端选择一种监看方式。按 Ctrl+C 只结束监看。默认间隔 2 秒，使用 --interval 1 可改为 1 秒。
 
 ```bash
-# 实时查看相对原目录的文件大小、增删行数
+# 实时查看文件大小和增删行数，标题显示比较基准
 agentfs diff --live --watch --stat "$DB"
 
 # 同时查看 .git 和 .agentfs 的变动
@@ -29,6 +29,30 @@ agentfs diff --live --patch --file ceph_health_check.sh "$DB"
 # 查看实际发生内容变化的路径
 agentfs diff --live --content --exclude .git --exclude .agentfs "$DB"
 ```
+
+## DELETED 为什么显示 0
+
+增删行数是两个版本的差异。一份仅在 AgentFS 会话中创建的文件相对原目录总是新增文件。即便后来删除了几行，原目录中也没有可以对比的旧行。如果文件已经在会话中提交过，可以用 Git HEAD 查看提交之后的修改。
+
+```bash
+# 对比当前提交与工作区，包含已暂存和未暂存的修改
+agentfs diff --live --watch --stat --against head "$DB"
+
+# 一次性核对某个文件的增删行数和具体内容
+agentfs diff --live --stat --patch --against head --file tests/run_tests.sh "$DB"
+
+# 按 fix5 的行为查看相对 AgentFS 原目录的完整变化
+agentfs diff --live --watch --stat --against base "$DB"
+
+# 还没有可供比较的提交时，监看启动之后相邻两次采样的变化
+agentfs diff --live --watch --stat --since-last "$DB"
+```
+
+- `Git HEAD <短提交号>` 表示统计表和按 p 打开的逐行视图都以该提交为基准。监看期间提交新版本后，下一次刷新会跟随新提交。已提交且未再次变化的文件将从列表中消失。暂停时保留原来的提交和采样。
+- `[base]` 表示和 AgentFS 原目录比较。`--live --watch` 搭配 `--stat` 或 `--patch` 时，如果原目录不含 .git，且在增量层根目录初始化了 Git 仓库并已有提交，fix6 自动使用 HEAD。其他情况继续比较原目录。单次查询要显式传入 `--against head`。离线查询仍然使用原目录。
+- `--against head` 需要项目根目录有常规 .git 目录和有效提交，不支持 .git 指针文件、嵌套仓库或子模块递归。读取 Git 的已提交文件内容，不运行外部 Git 命令。已有仓库在增量层切换引用后，读取部分 Git 元数据可能触发 FUSE 的复制行为。
+- Git 模式保留增量层新建的未跟踪文件，默认隐藏 .git 和 .agentfs，不套用 .gitignore。未跟踪文件相对 HEAD 仍显示为 A。重命名按删除和新增统计。只比较内容与类型，不计算权限差异，不应用 Git 内容过滤器。Git 模式与 `--since-last` 互斥。
+- DELETED 只统计基准版本中已存在、当前已删除或替换的文本行。缺少旧版本时无法还原监看前的编辑历史。
 
 使用 --since-last 时，首次采样建立基线，随后比较相邻两次采样的内容。默认显示逐行差异，也可搭配 --stat 或 --content。在交互终端中保留最近一次有变更的结果和时间。重定向时按次追加，跳过空闲刷新。连续写入有可能在同一次采样中合并，采样不保存历史版本，也不保证捕捉到间隔内被还原的修改。
 
@@ -60,7 +84,7 @@ agentfs diff --live --watch --patch --file ceph_health_check.sh "$DB"
 
 `Files 1-17/40` 表示当前显示 40 个文件中的前 17 个。表头和汇总固定显示。`Rows 1-21/405` 表示当前显示逐行视图的前 21 个屏幕行，包含文件头、区块头、上下文和长行折行。翻到中间时，标题下方会提示屏幕顶部的文件名。若终端拦截翻页键，请用 `f` 和 `b`。
 
-默认比较原始目录，刷新时保持滚动位置。指定 `--since-last` 后，下一批变动从头显示。阅读长差异时建议先按空格暂停。恢复后会重新采样，期间的多次写入可能合并。暂停期间不会检测会话结束，可随时按 q 退出。
+刷新时保持滚动位置。指定 `--since-last` 后，下一批变动从头显示。阅读长差异时建议先按空格暂停。恢复后会重新采样，期间的多次写入可能合并。暂停期间不会检测会话结束，可随时按 q 退出。
 
 ## 逐行显示
 
@@ -83,7 +107,7 @@ agentfs diff --live --patch --file ceph_health_check.sh "$DB" | less
 ## 输出和筛选
 
 - 普通 diff 和 --live 的默认列表保留 fix2 语义。M 表示原目录中已有的路径出现在增量层，单纯读取文件也可能触发。
-- --content、--stat、--patch、--since-last、--file 或 --exclude 任一选项都会启用内容比较。文件类型、大小、SHA-256 摘要相同的副本会被过滤。只改变权限或时间不计入内容差异。
+- --content、--stat、--patch、--since-last、--file 或 --exclude 任一选项都会启用内容比较。默认比较类型、大小和 SHA-256 摘要，Git 模式按文件类型和 Git blob ID 过滤未变化的文件。只改变权限或时间不计入内容差异。
 - 单次 --stat 或 --stat --patch 输出旧大小和新大小（字节）、文本增删行数和合计。--patch 在终端展示带标记的文本，重定向时使用统一差异格式。--stat 和 --patch 可同时使用。空目录只在列表模式显示。
 - --file 可多次指定文件或子目录。--exclude 可多次指定目录或文件名，排除规则优先。单个名称匹配任意层级的完整路径分量，例如 .git 不会匹配 .gitignore。多级路径从项目根开始匹配。使用实际路径，不展开通配符。
 - A、M、D 分别表示新增、修改、删除。f、d、l 分别表示文件、目录、符号链接。符号链接只比较目标路径文本。
@@ -96,6 +120,7 @@ agentfs diff --live --patch --file ceph_health_check.sh "$DB" | less
 使用所附脚本可在有 FUSE 环境的 Linux 上运行回归测试。
 
 ```bash
+bash test-watch-head.sh ./agentfs
 bash test-watch-pager.sh ./agentfs
 bash test-watch-stat.sh ./agentfs
 bash test-content-diff.sh ./agentfs

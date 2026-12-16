@@ -42,7 +42,7 @@ test -e ready
 script -qefc 'stty rows 24 cols 80; exec timeout --preserve-status -s INT 1 "$viewer" diff --live --watch --stat "$DB"' /dev/null >screen
 tr -d '\r' <screen | sed 's/\x1b\[[0-9;]*[JHm]//g' >plain
 cat plain
-grep -Eq '^Live diff  [0-9:]+  every 2s  Ctrl\+C to stop$' plain
+grep -Eq '^Live diff  [0-9:]+  every 2s  Ctrl\+C to stop  \[base\]$' plain
 grep -Fxq 'STATUS  FILE                       SIZE       ADDED    DELETED' plain
 grep -Fxq 'A       .gitignore                 128 B         +8         -0' plain
 grep -Fxq '5 files changed, 411 insertions(+), 12 deletions(-)' plain

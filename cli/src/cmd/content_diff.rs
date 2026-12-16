@@ -1,9 +1,10 @@
-//! Content comparison for Linux overlay sessions. Inspect only paths in the
-//! delta index so that reading base-only files does not trigger copy-up.
+//! Read working files from the delta index and resolve untouched files in
+//! the base directory directly so monitoring does not copy up their data.
+mod head;
 mod table;
 mod viewer;
 use super::live_diff::{self, Index, LiveIndex};
-use crate::opts::ContentOptions;
+use crate::opts::{Against, ContentOptions};
 use agentfs_sdk::{
     filesystem::AgentFS as Delta, AgentFSOptions, FileSystem, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
@@ -29,11 +30,17 @@ const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 // Absence from the index means "use base". An explicit None is a whiteout.
 type Frame = BTreeMap<String, Option<Node>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fingerprint {
+    Content([u8; 32]),
+    Blob(git2::Oid),
+}
+
 #[derive(Debug)]
 struct Node {
     kind: char,
     size: u64,
-    digest: [u8; 32],
+    digest: Fingerprint,
     text: Option<String>,
 }
 
@@ -46,13 +53,24 @@ impl PartialEq for Node {
 #[derive(Default)]
 struct Capture {
     hash: Sha256,
+    blob: Option<sha1::Sha1>,
     bytes: Vec<u8>,
     size: u64,
 }
 
 impl Capture {
+    // Compute the Git blob ID in the same bounded read, including for
+    // binary/large files. No extra pass through the live mount is needed.
+    fn git_blob(&mut self, size: u64) {
+        self.blob = Some(sha1::Sha1::new().chain_update(format!("blob {size}\0")));
+    }
+
     fn push(&mut self, data: &[u8], budget: usize) {
-        self.hash.update(data);
+        if let Some(hash) = &mut self.blob {
+            hash.update(data);
+        } else {
+            self.hash.update(data);
+        }
         self.size += data.len() as u64;
         if self.size <= MAX_TEXT.min(budget) as u64 {
             self.bytes.extend_from_slice(data);
@@ -75,7 +93,12 @@ impl Capture {
         Node {
             kind,
             size: self.size,
-            digest: self.hash.finalize().into(),
+            digest: match self.blob {
+                Some(hash) => Fingerprint::Blob(
+                    git2::Oid::from_bytes(&hash.finalize()).expect("SHA-1 object id"),
+                ),
+                None => Fingerprint::Content(self.hash.finalize().into()),
+            },
             text,
         }
     }
@@ -101,7 +124,7 @@ fn relative(path: &str) -> Result<&str> {
 
 // Anchor each lookup at a directory descriptor. Never traverse symlinks or
 // read the contents of a symlink target, a FIFO, or a device.
-fn read_at(root: &File, path: &str, budget: &mut usize) -> io::Result<Node> {
+fn read_at(root: &File, path: &str, budget: &mut usize, git: bool) -> io::Result<Node> {
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut parent = root.try_clone()?;
     let mut parts = path.rsplitn(2, '/');
@@ -122,7 +145,11 @@ fn read_at(root: &File, path: &str, budget: &mut usize) -> io::Result<Node> {
     let kind = match mode & S_IFMT {
         S_IFDIR => 'd',
         S_IFLNK => {
-            data.push(readlinkat(&parent, name, Vec::new())?.as_bytes(), *budget);
+            let link = readlinkat(&parent, name, Vec::new())?;
+            if git {
+                data.git_blob(link.as_bytes().len() as u64);
+            }
+            data.push(link.as_bytes(), *budget);
             'l'
         }
         S_IFREG => {
@@ -135,6 +162,9 @@ fn read_at(root: &File, path: &str, budget: &mut usize) -> io::Result<Node> {
             let meta = file.metadata()?;
             if !meta.is_file() {
                 return Err(io::Error::other("file type changed while reading"));
+            }
+            if git {
+                data.git_blob(meta.len());
             }
             // Bound each read even if the writer keeps appending.
             let mut file = file.take(meta.len());
@@ -154,7 +184,11 @@ fn read_at(root: &File, path: &str, budget: &mut usize) -> io::Result<Node> {
 }
 
 fn disk(root: &File, rel: &str, budget: &mut usize) -> Result<Option<Node>> {
-    match read_at(root, rel, budget) {
+    read_node(root, rel, budget, false)
+}
+
+fn read_node(root: &File, rel: &str, budget: &mut usize, git: bool) -> Result<Option<Node>> {
+    match read_at(root, rel, budget, git) {
         Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => Ok(None),
         result => result
             .map(Some)
@@ -190,7 +224,7 @@ async fn stored(fs: &Delta, ino: i64, mode: u32, budget: &mut usize) -> Result<N
 }
 
 enum Source<'a> {
-    Mounted(File),
+    Mounted(File, bool),
     Offline(&'a Delta),
 }
 
@@ -209,7 +243,7 @@ async fn capture(index: Index, source: Source<'_>, opts: &ContentOptions) -> Res
             continue;
         }
         let node = match &source {
-            Source::Mounted(root) => disk(root, rel, &mut budget)?,
+            Source::Mounted(root, git) => read_node(root, rel, &mut budget, *git)?,
             Source::Offline(fs) => Some(
                 stored(fs, ino, mode, &mut budget)
                     .await
@@ -362,14 +396,44 @@ fn render(
     Ok(stats)
 }
 
-async fn live_frame(addr: &str, opts: &ContentOptions) -> Result<Option<(String, Frame)>> {
+struct LiveFrame {
+    base: String,
+    current: Frame,
+    head: Option<(git2::Oid, Frame)>,
+}
+
+async fn live_frame(addr: &str, opts: &ContentOptions, watch: bool) -> Result<Option<LiveFrame>> {
     let Some((base, mount, index)) = live_diff::fetch::<LiveIndex>(addr).await? else {
         return Ok(None);
     };
     let root =
         File::open(&mount).with_context(|| format!("Opening live mount {}", mount.display()))?;
-    let frame = capture(index, Source::Mounted(root), opts).await?;
-    Ok(Some((base, frame)))
+    let repo = head::resolve(&mount, Path::new(&base), &index, opts, watch)?;
+    let mut filters = opts.clone();
+    if (repo.is_some() || (watch && opts.stat && !opts.patch)) && !opts.all {
+        for internal in [".git", ".agentfs"] {
+            if !opts
+                .files
+                .iter()
+                .any(|path| path.split('/').any(|part| part == internal))
+            {
+                filters.excludes.push(internal.to_owned());
+            }
+        }
+    }
+    let mut current = capture(index, Source::Mounted(root, repo.is_some()), &filters).await?;
+    let head = if let Some((repo, id)) = repo {
+        let before = head::compare(&repo, id, &File::open(&base)?, &mut current, &filters)
+            .context("Reading Git HEAD for live diff")?;
+        Some((id, before))
+    } else {
+        None
+    };
+    Ok(Some(LiveFrame {
+        base,
+        current,
+        head,
+    }))
 }
 
 pub async fn show(
@@ -377,7 +441,7 @@ pub async fn show(
     live: bool,
     watch: bool,
     seconds: u64,
-    mut opts: ContentOptions,
+    opts: ContentOptions,
 ) -> Result<()> {
     let options = AgentFSOptions::resolve(id)?;
     let tty = io::stdout().is_terminal();
@@ -397,17 +461,6 @@ pub async fn show(
     }
 
     let compact = watch && opts.stat && !opts.patch;
-    if compact && !opts.all {
-        for internal in [".git", ".agentfs"] {
-            if !opts
-                .files
-                .iter()
-                .any(|path| path.split('/').any(|part| part == internal))
-            {
-                opts.excludes.push(internal.to_owned());
-            }
-        }
-    }
     let db = options.db_path()?;
     let addr = live_diff::address(&db, 2)?;
     if watch && tty {
@@ -415,13 +468,19 @@ pub async fn show(
     }
     let mut previous = None;
     let mut last_output: Option<String> = None;
+    let mut last_head = None;
 
     loop {
         let frame = tokio::select! {
-            result = timeout(Duration::from_secs(40), live_frame(&addr, &opts)) => result.context("Live content diff timed out")??,
+            result = timeout(Duration::from_secs(40), live_frame(&addr, &opts, watch)) => result.context("Live content diff timed out")??,
             _ = tokio::signal::ctrl_c(), if watch => return Ok(()),
         };
-        let Some((base, current)) = frame else {
+        let Some(LiveFrame {
+            base,
+            current,
+            head,
+        }) = frame
+        else {
             if last_output.is_some() {
                 eprintln!("Live session ended.");
                 return Ok(());
@@ -434,7 +493,7 @@ pub async fn show(
         } else {
             render(
                 &File::open(&base)?,
-                previous.as_ref(),
+                head.as_ref().map(|(_, frame)| frame).or(previous.as_ref()),
                 &current,
                 &opts,
                 if compact {
@@ -448,13 +507,18 @@ pub async fn show(
             previous = Some(current);
         }
         let idle = text == "No changes\n";
-        if last_output.is_none() && !compact {
-            eprintln!("Using agent: {id}\nBase: {base}");
+        let commit = head.as_ref().map(|(id, _)| *id);
+        if last_head != commit || (last_output.is_none() && !compact) {
+            if let Some(commit) = commit {
+                eprintln!("Using agent: {id}\nGit HEAD: {commit}");
+            } else {
+                eprintln!("Using agent: {id}\nBase: {base}");
+            }
         }
         let changed = if opts.since_last {
             !idle
         } else {
-            last_output.as_ref() != Some(&text)
+            last_output.as_ref() != Some(&text) || last_head != commit
         };
         if changed {
             if watch && last_output.is_some() {
@@ -463,6 +527,7 @@ pub async fn show(
             viewer::print_report(&text, &opts)?;
         }
         last_output = Some(text);
+        last_head = commit;
         io::stdout().flush()?;
         if !watch {
             return Ok(());

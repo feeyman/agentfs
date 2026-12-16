@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs"
-version = "0.6.4-pr349-cf78732-fix5"
+version = "0.6.4-pr349-cf78732-fix6"
 dependencies = [
  "aegis",
  "agentfs-sandbox",
@@ -85,6 +85,7 @@ dependencies = [
  "clap_complete",
  "dirs",
  "filetime",
+ "git2",
  "libc",
  "log",
  "memchr",
@@ -99,6 +100,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "similar",
  "smallvec",
@@ -2557,6 +2559,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
