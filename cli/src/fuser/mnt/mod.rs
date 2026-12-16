@@ -37,7 +37,10 @@ pub(crate) fn is_mounted(fuse_device: &File) -> bool {
         let res = unsafe { poll(&mut poll_result, 1, 0) };
         break match res {
             0 => true,
-            1 => (poll_result.revents & libc::POLLERR) != 0,
+            // With no events requested, poll only reports exceptional states.
+            // Linux signals POLLERR when the FUSE connection has been torn down.
+            // Do not unmount the path again after an external unmount.
+            1 => false,
             -1 => {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
