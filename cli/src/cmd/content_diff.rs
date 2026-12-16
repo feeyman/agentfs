@@ -1,5 +1,6 @@
 //! Content comparison for Linux overlay sessions. Inspect only paths in the
 //! delta index so that reading base-only files does not trigger copy-up.
+mod table;
 use super::live_diff::{self, Index, LiveIndex};
 use crate::opts::ContentOptions;
 use agentfs_sdk::{
@@ -17,6 +18,7 @@ use std::{
     path::Path,
     time::Duration,
 };
+use table::{Row, Screen};
 use tokio::time::{sleep, timeout};
 
 const CHUNK: usize = 128 * 1024;
@@ -235,8 +237,10 @@ fn render(
     prev: Option<&Frame>,
     current: &Frame,
     opts: &ContentOptions,
+    screen: Option<Screen>,
 ) -> Result<String> {
     let patch = opts.patch || (opts.since_last && !opts.stat && !opts.content);
+    let mut rows = Vec::new();
     let mut stats = String::new();
     let mut body = String::new();
     let (mut files, mut added, mut deleted, mut opaque) = (0usize, 0usize, 0usize, 0usize);
@@ -283,7 +287,7 @@ fn render(
             }
         };
         let (a, b) = (label(old, 'a'), label(new, 'b'));
-        let mut counts = String::new();
+        let mut lines = None;
         let lhs = old.map_or(Some(""), |n| n.text.as_deref());
         let rhs = new.map_or(Some(""), |n| n.text.as_deref());
         if let (Some(left), Some(right)) = (lhs, rhs) {
@@ -301,7 +305,7 @@ fn render(
                 }
                 added += ins;
                 deleted += del;
-                counts = format!("+{ins} -{del}");
+                lines = Some((ins, del));
             }
             if patch {
                 if left != right {
@@ -312,7 +316,6 @@ fn render(
             }
         } else {
             opaque += 1;
-            counts = "binary/large".into();
             if patch {
                 writeln!(
                     body,
@@ -320,12 +323,24 @@ fn render(
                 )?;
             }
         }
-        if opts.stat {
+        if screen.is_some() {
+            rows.push(Row::new(status, path, now, lines));
+        } else if opts.stat {
+            let counts = lines.map_or_else(|| "binary/large".into(), |(a, d)| format!("+{a} -{d}"));
             writeln!(
                 stats,
                 "{status} {kind} /{path}    {was} -> {now} bytes    {counts}"
             )?;
         }
+    }
+    if let Some(screen) = screen.filter(|_| !rows.is_empty()) {
+        return Ok(table::format_table(
+            screen,
+            &mut rows,
+            added,
+            deleted,
+            opts.since_last,
+        ));
     }
     if opts.stat && files > 0 {
         writeln!(
@@ -355,7 +370,7 @@ pub async fn show(
     live: bool,
     watch: bool,
     seconds: u64,
-    opts: ContentOptions,
+    mut opts: ContentOptions,
 ) -> Result<()> {
     let options = AgentFSOptions::resolve(id)?;
     if !live {
@@ -367,10 +382,22 @@ pub async fn show(
         let index = live_diff::snapshot(&agent.fs.get_pool()).await?;
         let frame = capture(index, Source::Offline(&agent.fs), &opts).await?;
         eprintln!("Using agent: {id}\nBase: {base}");
-        print!("{}", render(&File::open(base)?, None, &frame, &opts)?);
+        print!("{}", render(&File::open(base)?, None, &frame, &opts, None)?);
         return Ok(());
     }
 
+    let compact = watch && opts.stat && !opts.patch;
+    if compact && !opts.all {
+        for internal in [".git", ".agentfs"] {
+            if !opts
+                .files
+                .iter()
+                .any(|path| path.split('/').any(|part| part == internal))
+            {
+                opts.excludes.push(internal.to_owned());
+            }
+        }
+    }
     let db = options.db_path()?;
     let addr = live_diff::address(&db, 2)?;
     let terminal = watch && io::stdout().is_terminal();
@@ -387,12 +414,19 @@ pub async fn show(
                 eprintln!("Live session ended.");
                 return Ok(());
             }
-            bail!("No live overlay session for {db}. Start exec or mount with fix3 as the same user, or omit --live after exit.");
+            bail!("No live overlay session for {db}. Start exec or mount with fix3 or newer as the same user, or omit --live after exit.");
         };
+        let screen = compact.then(Screen::current);
         let text = if opts.since_last && previous.is_none() {
             "Baseline captured. Waiting for changes...\n".to_owned()
         } else {
-            render(&File::open(&base)?, previous.as_ref(), &current, &opts)?
+            render(
+                &File::open(&base)?,
+                previous.as_ref(),
+                &current,
+                &opts,
+                screen,
+            )?
         };
         if opts.since_last {
             previous = Some(current);
@@ -400,12 +434,19 @@ pub async fn show(
         let idle = text == "No changes\n";
         if terminal {
             let now = chrono::Local::now().format("%H:%M:%S").to_string();
-            let mode = if opts.since_last {
-                "since last refresh"
+            if let Some(screen) = screen {
+                println!(
+                    "\x1b[2J\x1b[H{}\n",
+                    screen.title(&now, seconds, opts.since_last)
+                );
             } else {
-                "vs base"
-            };
-            println!("\x1b[2J\x1b[HLive diff ({mode})  {now}  every {seconds}s  Ctrl+C to stop\nDB: {}\nBase: {}\n", escaped(&db), escaped(&base));
+                let mode = if opts.since_last {
+                    "since last refresh"
+                } else {
+                    "vs base"
+                };
+                println!("\x1b[2J\x1b[HLive diff ({mode})  {now}  every {seconds}s  Ctrl+C to stop\nDB: {}\nBase: {}\n", escaped(&db), escaped(&base));
+            }
             if opts.since_last && !idle && last_output.is_some() {
                 last_change = Some(now);
             }
@@ -418,7 +459,7 @@ pub async fn show(
             }
             print!("{}", last_output.as_deref().unwrap_or_default());
         } else {
-            if last_output.is_none() {
+            if last_output.is_none() && !compact {
                 eprintln!("Using agent: {id}\nBase: {base}");
             }
             let changed = if opts.since_last {

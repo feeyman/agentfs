@@ -11,9 +11,12 @@ pub struct ContentOptions {
     /// List actual content changes, ignoring unchanged copies
     #[arg(long)]
     pub content: bool,
-    /// Show old/new sizes in bytes and line counts
+    /// Show size and line counts (compact table with --watch)
     #[arg(long)]
     pub stat: bool,
+    /// Include .git and .agentfs in the compact watch table
+    #[arg(long, requires_all = ["watch", "stat"], conflicts_with = "patch")]
+    pub all: bool,
     /// Show unified text differences
     #[arg(long)]
     pub patch: bool,
