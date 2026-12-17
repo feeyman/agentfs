@@ -25,7 +25,7 @@ pub(crate) struct First {
     stream: StdStream,
     name: String,
     identity: Identity,
-    session_id: String,
+    pub(crate) session_id: String,
 }
 
 pub(crate) struct Claim {
@@ -134,6 +134,8 @@ impl Claim {
         base: Option<String>,
         first: Option<First>,
         published: &std::sync::atomic::AtomicBool,
+        session_id: String,
+        recorder: events::Recorder,
     ) -> Result<()> {
         let pid = std::process::id();
         let mut unmount = fuse.unmount_callable();
@@ -153,10 +155,9 @@ impl Claim {
                 let mut hup = signal(SignalKind::hangup())?;
                 let info = Session {
                     version: VERSION,
-                    session_id: first
-                        .as_ref()
-                        .map(|f| f.session_id.clone())
-                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    session_id,
+                    events_v1: true,
+                    event_warning: recorder.warning.clone(),
                     identity: self.identity,
                     db: self.db.clone(),
                     base,
@@ -178,7 +179,7 @@ impl Claim {
                 fs::rename(tmp, &self.record)?;
                 published.store(true, std::sync::atomic::Ordering::Release);
                 tokio::select! {
-                    result = members(listener, info, first) => result,
+                    result = members(listener, info, first, recorder.clone()) => result,
                     _ = rx => Ok(None),
                     _ = term.recv() => Ok(None),
                     _ = interrupt.recv() => Ok(None),
@@ -194,6 +195,7 @@ impl Claim {
                 .map_err(|_| anyhow::anyhow!("FUSE thread panicked"))??;
             result
         })?;
+        drop(recorder);
         drop(self);
         drop(last);
         Ok(())
@@ -221,7 +223,8 @@ pub fn service() -> Result<()> {
         socket.peer_cred()?.uid() == uid(),
         "Workspace user mismatch"
     );
-    let (path, identity, name): (String, Identity, String) = rt.block_on(receive(&mut socket))?;
+    let (path, identity, name, no_events): (String, Identity, String, bool) =
+        rt.block_on(receive(&mut socket))?;
     let session_id = Uuid::new_v4().to_string();
     let mountpoint = directory()?.join(format!("mnt-{session_id}"));
     let first_stream = StdStream::from(socket.as_fd().try_clone_to_owned()?);
@@ -229,6 +232,7 @@ pub fn service() -> Result<()> {
     let result = super::super::mount::mount_fuse(
         MountArgs {
             id_or_path: path,
+            no_events,
             mountpoint: mountpoint.clone(),
             auto_unmount: false,
             allow_other: false,
@@ -254,7 +258,7 @@ pub fn service() -> Result<()> {
 
 enum Event {
     Request(UnixStream, Request),
-    Started(UnixStream, String, u32),
+    Started(UnixStream, String, u32, bool),
     Left(UnixStream, String),
     Done,
 }
@@ -305,6 +309,7 @@ async fn members(
     listener: UnixListener,
     session: Session,
     first: Option<First>,
+    recorder: events::Recorder,
 ) -> Result<Option<UnixStream>> {
     let mut tasks = JoinSet::new();
     let mut online = BTreeMap::<String, Member>::new();
@@ -316,6 +321,7 @@ async fn members(
             session_id: session.session_id.clone(),
             identity: first.identity,
             name: Some(first.name),
+            events: false,
         };
         check(&request, &session)?;
         tasks.spawn(async { Event::Request(stream, request) });
@@ -330,6 +336,14 @@ async fn members(
         };
         match event {
             Event::Request(mut stream, request) => {
+                if request.events {
+                    let status = Response::Events(recorder.status());
+                    tasks.spawn(async move {
+                        let _ = send(&mut stream, &status).await;
+                        Event::Done
+                    });
+                    continue;
+                }
                 let Some(name) = request.name else {
                     let list =
                         Response::Agents(online.values().filter(|m| m.pid != 0).cloned().collect());
@@ -366,28 +380,32 @@ async fn members(
                 let ready = Response::Ready(session.clone());
                 tasks.spawn(async move {
                     if send(&mut stream, &ready).await.is_ok() {
-                        if let Ok(pid) = receive::<u32>(&mut stream).await {
+                        if let Ok(Ok((pid, ack))) = timeout(WAIT, registration(&mut stream)).await {
                             if pid > 0 {
-                                return Event::Started(stream, name, pid);
+                                return Event::Started(stream, name, pid, ack);
                             }
                         }
                     }
                     Event::Left(stream, name)
                 });
             }
-            Event::Started(mut stream, name, pid) => {
+            Event::Started(mut stream, name, pid, ack) => {
                 starting = false;
-                online
-                    .get_mut(&name)
-                    .context("Lost member reservation")?
-                    .pid = pid;
+                let member = online.get_mut(&name).context("Lost member reservation")?;
+                member.pid = pid;
+                let registered = recorder.online(member);
                 tasks.spawn(async move {
+                    if ack && (!registered || stream.write_u8(1).await.is_err()) {
+                        return Event::Left(stream, name);
+                    }
                     let _ = stream.read_u8().await;
                     Event::Left(stream, name)
                 });
             }
             Event::Left(mut stream, name) => {
-                online.remove(&name);
+                if let Some(m) = online.remove(&name) {
+                    recorder.offline(&m);
+                }
                 if session.managed && online.is_empty() {
                     return Ok(Some(stream));
                 }
@@ -396,4 +414,17 @@ async fn members(
             Event::Done => {}
         }
     }
+}
+
+// Fix7 clients send a length-prefixed JSON PID after spawn. The reserved
+// length distinguishes a fixed-size pre-exec frame, which requires an ACK.
+async fn registration(stream: &mut UnixStream) -> Result<(u32, bool)> {
+    let size = stream.read_u32().await?;
+    if size == u32::MAX {
+        return Ok((stream.read_u32().await?, true));
+    }
+    ensure!(size <= 10, "invalid PID length");
+    let mut data = vec![0; size as usize];
+    stream.read_exact(&mut data).await?;
+    Ok((serde_json::from_slice(&data)?, false))
 }

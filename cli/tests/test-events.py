@@ -1,0 +1,218 @@
+"""Integration tests for event history on a real Linux FUSE overlay."""
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import shutil
+import sys
+import tempfile
+import time
+
+exe = Path(sys.argv[1]).resolve()
+old = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
+
+
+def cli(*args, binary=exe, fail=False):
+    p = sp.run([binary, *args], capture_output=True, text=True, timeout=30)
+    assert (p.returncode != 0) == fail, (args, p.stdout, p.stderr)
+    return p.stderr if fail else p.stdout
+
+
+def events(*args):
+    return json.loads(cli("events", "demo", "--format", "json", *args))
+
+
+def join(name, code):
+    cli("join", "--name", name, "demo", sys.executable, "-c", code)
+
+
+def mount(*args, binary=exe):
+    p = sp.Popen([binary, "mount", "--foreground", *args, "demo", "mnt"])
+    for _ in range(200):
+        if record.exists():
+            return p
+        assert p.poll() is None
+        time.sleep(.025)
+    p.terminate()
+    p.wait(5)
+    raise AssertionError("mount timeout")
+
+
+def stop(p):
+    p.terminate()
+    assert p.wait(8) == 0
+
+
+def history():
+    p = mount()
+    try:
+        observer = sp.Popen([exe, "events", "demo", "--watch", "--format", "json"],
+                            stdout=sp.PIPE, text=True)
+        assert json.loads(observer.stdout.readline())["status"] == "active"
+        join("codex", "open('script','ab').write(b'private-text')")
+        join("qwen", "import os; os.truncate('script',4)")
+        assert Path("mnt/script").read_bytes() == Path("base/script").read_bytes() == b"base"
+        join("claude", """
+import os
+os.mkdir('pkg')
+with open('pkg/tmp','wb') as f:
+    f.write(b'private-text')
+    os.rename('pkg','dir')
+    os.replace('dir/tmp','script')
+    f.write(b'!')
+os.symlink('script','link')
+os.link('script','hard')
+os.unlink('hard')
+os.unlink('link')
+os.rmdir('dir')
+""")
+        Path("mnt/unknown").write_bytes(b"visitor")
+        join("codex", "open('a','w').write('A')")
+        rows = events()["items"]
+        names = {r["name"] for r in rows}
+        assert names == {"codex", "qwen", "claude", None}, rows
+        assert {r["op"] for r in rows} >= {"CREATE", "WRITE", "TRUNCATE", "RENAME",
+                                          "LINK", "SYMLINK", "UNLINK", "MKDIR", "RMDIR"}
+        writes = [r for r in rows if r["op"] == "WRITE"]
+        assert [r["name"] for r in writes] == ["codex", "claude", None, "codex"], rows
+        assert writes[1]["path"] == "script", writes[1]
+        assert len({r["agent_id"] for r in events("--agent", "codex")["items"]}) == 2
+        renames = events("--path", "dir/tmp")["items"]
+        assert len(renames) == 1 and renames[0]["new_path"] == "script"
+        assert renames[0] in events("--path", "script")["items"]
+        assert renames[0]["object_id"] == writes[1]["object_id"]
+        assert renames[0]["replaced_object_id"] == writes[0]["object_id"]
+        assert events("--agent", "unknown")["items"] == [r for r in rows if r["name"] is None]
+        assert events("--agent-id", writes[0]["agent_id"], "--since", "1h")["items"] == [writes[0]]
+        assert not events("--until", rows[0]["time"])["items"]
+        assert "private-text" not in json.dumps(rows)
+        stats = events("--stat")["items"]
+        assert sum(r["success"] for r in stats) == len(rows)
+        assert sum(r["written_bytes"] for r in stats) == sum(r["written_bytes"] for r in writes)
+        first = events("--limit", "3")
+        part = first
+        combined = list(part["items"])
+        join("late", "open('last','w').close()")
+        while part["has_more"]:
+            part = events("--limit", "3", "--after", part["next_cursor"])
+            combined.extend(part["items"])
+        assert combined == rows
+        assert "Cursor" in cli("events", "demo", "--after", first["next_cursor"],
+                               "--agent", "codex", fail=True)
+        if old:
+            cli("join", "demo", "true", binary=old)
+            cli("agents", "demo", binary=old)
+    finally:
+        stop(p)
+    observed = [json.loads(s) for s in observer.communicate(timeout=8)[0].splitlines()]
+    assert observer.returncode == 0 and observed[-1]["status"] == "ended", observed[-1]
+    after = events()
+    assert after["status"] == "ended" and not after["gaps"]
+    assert [r for r in observed if r["kind"] == "file"] == after["items"]
+    assert after == json.loads(cli("events", "--workspace-id", after["workspace_id"], "--format", "json"))
+    sid = after["session_id"]
+    cli("exec", "demo", "sh", "-c", "echo second > other")
+    assert events()["session_id"] != sid and len(events("--sessions")) == 2
+    assert events("--session", sid) == after
+    folder = Path("state/agentfs/events", after["workspace_id"], sid)
+    segment, = folder.glob("*.jsonl")
+    assert segment.stat().st_mode & 0o777 == 0o600
+    assert b"private-text" not in segment.read_bytes()
+    with segment.open("ab") as f:
+        f.write(b'{"seq":')
+    assert events("--session", sid)["status"] == "incomplete"
+    print("PASS live, offline, watch, rename, history, filters, cursor, stats, corrupt tail")
+
+
+def ceph_simulation():
+    # All input is synthetic. The three commands share a mount concurrently.
+    commands = {
+        "codex": "echo HEALTH_OK > health; while [ ! -e reviewed ]; do sleep .02; done",
+        "qwen": "while [ ! -s health ]; do sleep .02; done; grep -q HEALTH_OK health; echo pass > tests-ok; while [ ! -e reviewed ]; do sleep .02; done",
+        "claude": "while [ ! -s tests-ok ]; do sleep .02; done; grep -q pass tests-ok; echo yes > reviewed",
+    }
+    p = mount()
+    clients = []
+    try:
+        for name, command in commands.items():
+            clients.append(sp.Popen([exe, "join", "--name", name, "demo", "sh", "-ec", command]))
+        for client in clients:
+            assert client.wait(10) == 0
+    finally:
+        stop(p)
+        for client in clients:
+            if client.poll() is None:
+                client.kill()
+                client.wait()
+    rows = events()["items"]
+    assert [(r["name"], r["path"]) for r in rows if r["op"] == "WRITE"] == [
+        ("codex", "health"), ("qwen", "tests-ok"), ("claude", "reviewed")]
+    print("PASS simulated Ceph check by three shell members")
+
+
+def large_history():
+    cli("exec", "demo", sys.executable, "-c", """
+import os
+fd = os.open("large", os.O_CREAT | os.O_WRONLY)
+for i in range(10000):
+    os.write(fd, b"x")
+os.close(fd)
+""")
+    page = events("--path", "large", "--limit", "1000")
+    seen = []
+    while True:
+        assert not page["gaps"]
+        seen.extend(r["seq"] for r in page["items"])
+        if not page["has_more"]:
+            break
+        page = events("--path", "large", "--limit", "1000", "--after", page["next_cursor"])
+    assert len(seen) == len(set(seen)) == 10001 and seen == sorted(seen)
+    assert events("--stat", "--path", "large")["items"][0]["written_bytes"] == 10000
+    if old:
+        Path("copy").mkdir()
+        for f in Path(".agentfs").glob("demo.db*"):
+            shutil.copy2(f, Path("copy", f.name))
+        assert cli("exec", "copy/demo.db", "wc", "-c", "large", binary=old).split()[0] == "10000"
+    print("PASS 10000 writes, stable pagination and byte count")
+
+
+def lifecycle():
+    p = mount("--no-events")
+    try:
+        assert "disabled" in cli("events", "demo", fail=True)
+        join("test", "open('ignore','w').close()")
+    finally:
+        stop(p)
+    p = mount()
+    join("a", "open('owned','w').close()")
+    p.kill()
+    p.wait(10)
+    sp.run(["fusermount3", "-uz", "mnt"], check=True)
+    assert events()["status"] == "incomplete"
+    cli("exec", "demo", "true")
+    if old:
+        p = mount(binary=old)
+        try:
+            cli("join", "demo", "true")
+            assert "Upgrade" in cli("events", "demo", fail=True)
+        finally:
+            stop(p)
+    print("PASS disabled, crash recovery and protocol checks")
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    os.environ.update(HOME=work, XDG_STATE_HOME=work+"/state")
+    Path("base").mkdir()
+    Path("base/script").write_bytes(b"base")
+    Path("mnt").mkdir()
+    cli("init", "demo", "--base", Path("base").resolve())
+    db = Path(".agentfs/demo.db").stat()
+    record = Path(f"/tmp/agentfs-workspaces-{os.geteuid()}/{db.st_dev}-{db.st_ino}.json")
+    try:
+        history()
+        lifecycle()
+        ceph_simulation()
+        large_history()
+    finally:
+        os.chdir("/")

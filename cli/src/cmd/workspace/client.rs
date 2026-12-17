@@ -10,13 +10,17 @@ use std::{
 };
 use tokio::signal::unix::{signal, SignalKind};
 
-fn resolve(id: &str) -> Result<(PathBuf, Identity)> {
+pub(super) fn resolve(id: &str) -> Result<(PathBuf, Identity)> {
     let path = fs::canonicalize(AgentFSOptions::resolve(id)?.db_path()?)?;
     let identity = Identity::read(&path)?;
     Ok((path, identity))
 }
 
-async fn connect(identity: Identity, name: Option<String>) -> Result<UnixStream> {
+pub(super) async fn connect(
+    identity: Identity,
+    name: Option<String>,
+    events: bool,
+) -> Result<UnixStream> {
     let session: Session =
         serde_json::from_slice(&fs::read(identity.record()?).context(INACTIVE)?)?;
     ensure!(
@@ -43,6 +47,7 @@ async fn connect(identity: Identity, name: Option<String>) -> Result<UnixStream>
             version: VERSION,
             identity,
             session_id: session.session_id,
+            events,
             name,
         },
     )
@@ -63,7 +68,7 @@ async fn response(socket: &mut UnixStream) -> Result<Response> {
 pub fn agents(id: &str, format: &str) -> Result<()> {
     let (_, identity) = resolve(id).context(INACTIVE)?;
     let members = runtime()?.block_on(async {
-        let mut socket = connect(identity, None).await?;
+        let mut socket = connect(identity, None, false).await?;
         match response(&mut socket).await? {
             Response::Agents(list) => Ok(list),
             _ => bail!("Expected workspace member list"),
@@ -97,8 +102,10 @@ pub fn launch(
     command: PathBuf,
     args: Vec<String>,
     create: bool,
+    no_events: bool,
 ) -> ! {
-    let result = runtime().and_then(|rt| rt.block_on(run(id, name, command, args, create)));
+    let result =
+        runtime().and_then(|rt| rt.block_on(run(id, name, command, args, create, no_events)));
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
@@ -114,6 +121,7 @@ async fn run(
     command: PathBuf,
     args: Vec<String>,
     create: bool,
+    no_events: bool,
 ) -> Result<i32> {
     let (path, identity) = resolve(&id).context(INACTIVE)?;
     let name = name.unwrap_or_else(|| {
@@ -139,10 +147,10 @@ async fn run(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        send(&mut socket, &(&path, identity, name)).await?;
+        send(&mut socket, &(&path, identity, name, no_events)).await?;
         socket
     } else {
-        connect(identity, Some(name)).await?
+        connect(identity, Some(name), false).await?
     };
     let Response::Ready(session) = response(&mut socket).await? else {
         bail!("Expected workspace reservation")
@@ -155,12 +163,18 @@ async fn run(
         Identity::read(&session.mountpoint)? == session.mount_identity,
         "Mount disappeared. Retry join"
     );
+    if let Some(warning) = session.event_warning.as_ref() {
+        eprintln!("Warning: event recording unavailable: {warning}");
+    }
     let mut process = tokio::process::Command::new(&command);
     process
         .args(args)
         .current_dir(&session.mountpoint)
         .kill_on_drop(true);
     let launcher = std::process::id();
+    use std::os::fd::AsRawFd;
+    let control = socket.as_raw_fd();
+    let barrier = session.events_v1;
     // SAFETY: only async-signal-safe Linux system calls between fork and exec.
     // A SIGKILL to the launcher must not leave a command using a detached mount.
     unsafe {
@@ -170,6 +184,25 @@ async fn run(
             }
             if libc::getppid() as u32 != launcher {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            // The socket is CLOEXEC. Register before exec so a short-lived
+            // program cannot finish writing before its PID becomes visible.
+            if barrier {
+                let mut frame = [0xffu8; 8];
+                frame[4..].copy_from_slice(&(libc::getpid() as u32).to_be_bytes());
+                let mut ack = 0u8;
+                let mut poll = libc::pollfd {
+                    fd: control,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if libc::send(control, frame.as_ptr().cast(), 8, libc::MSG_NOSIGNAL) != 8
+                    || libc::poll(&mut poll, 1, 10000) != 1
+                    || libc::read(control, (&mut ack as *mut u8).cast(), 1) != 1
+                    || ack != 1
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ECONNABORTED));
+                }
             }
             Ok(())
         });
@@ -182,7 +215,9 @@ async fn run(
         }
     };
     let pid = child.id().context("Missing command PID")?;
-    send(&mut socket, &pid).await?;
+    if !barrier {
+        send(&mut socket, &pid).await?;
+    }
     let status = loop {
         let sig = tokio::select! {
             status = child.wait() => break status?,

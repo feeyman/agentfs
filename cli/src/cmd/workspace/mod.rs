@@ -1,6 +1,7 @@
 //! Linux local FUSE membership. Discovery only stats the resolved DB.
 //! The live-diff sockets and the run sandbox have independent protocols.
 mod client;
+pub mod events;
 mod server;
 pub use client::{agents, launch};
 pub use server::service;
@@ -95,6 +96,10 @@ struct Session {
     mountpoint: PathBuf,
     mount_identity: Identity,
     managed: bool,
+    #[serde(default)]
+    events_v1: bool,
+    #[serde(default)]
+    event_warning: Option<String>,
     pid: u32,
     start_ticks: u64,
 }
@@ -114,6 +119,8 @@ struct Request {
     version: u32,
     session_id: String,
     identity: Identity,
+    #[serde(default)]
+    events: bool,
     // None is a read-only list request.
     name: Option<String>,
 }
@@ -122,6 +129,7 @@ struct Request {
 enum Response {
     Ready(Session),
     Agents(Vec<Member>),
+    Events(serde_json::Value),
     Error(String),
 }
 

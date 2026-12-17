@@ -33,6 +33,8 @@ const DEFAULT_NFS_PORT: u32 = 11111;
 /// Arguments for the mount command.
 #[derive(Debug, Clone)]
 pub struct MountArgs {
+    #[cfg(target_os = "linux")]
+    pub no_events: bool,
     /// The agent filesystem ID or path.
     pub id_or_path: String,
     /// The mountpoint path.
@@ -181,9 +183,26 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
             }
         })?;
 
-        let mut session = crate::fuse::session(fs, fuse_opts, rt)?;
+        let session_id = first
+            .as_ref()
+            .map(|f| f.session_id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let recorder = match &base {
+            Some(base) if !args.no_events && claim.is_some() => {
+                super::workspace::events::Recorder::start(
+                    &live_path,
+                    base,
+                    &live_mount,
+                    &session_id,
+                )
+            }
+            _ => Default::default(),
+        };
+        let mut session = crate::fuse::session(fs, fuse_opts, rt, recorder.clone())?;
         if let Some(claim) = claim {
-            claim.serve(session, live_mount, base, first, &published)
+            claim.serve(
+                session, live_mount, base, first, &published, session_id, recorder,
+            )
         } else {
             published.store(true, std::sync::atomic::Ordering::Release);
             Ok(session.run()?)

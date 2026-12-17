@@ -100,6 +100,7 @@ struct OpenFile {
 }
 
 struct AgentFSFuse {
+    events: crate::cmd::workspace::events::Capture,
     fs: Arc<dyn FileSystem>,
     runtime: Runtime,
     /// Maps file handle -> open file state
@@ -123,9 +124,15 @@ impl Filesystem for AgentFSFuse {
     ///   directory handles, reducing round-trips for directory operations.
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> Result<(), libc::c_int> {
         tracing::debug!("FUSE::init");
+        // Delayed page-cache requests lose the originating process identity.
+        let writeback = if self.events.recorder.enabled() {
+            0
+        } else {
+            FUSE_WRITEBACK_CACHE
+        };
         let _ = config.add_capabilities(
             FUSE_ASYNC_READ
-                | FUSE_WRITEBACK_CACHE
+                | writeback
                 | FUSE_PARALLEL_DIROPS
                 | FUSE_CACHE_SYMLINKS
                 | FUSE_NO_OPENDIR_SUPPORT,
@@ -157,6 +164,7 @@ impl Filesystem for AgentFSFuse {
         match result {
             Ok(Some(stats)) => {
                 let attr = fillattr(&stats);
+                self.events.remember(parent, name, attr.ino);
                 reply.entry(&TTL, &attr, 0);
             }
             Ok(None) => reply.error(libc::ENOENT),
@@ -208,7 +216,7 @@ impl Filesystem for AgentFSFuse {
     /// Other attribute changes (uid, gid, timestamps) are accepted but ignored.
     fn setattr(
         &mut self,
-        _req: &Request,
+        req: &Request,
         ino: u64,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -261,6 +269,13 @@ impl Filesystem for AgentFSFuse {
 
         // Handle truncate
         if let Some(new_size) = size {
+            let event = self.events.io(
+                req.pid(),
+                ino,
+                fh,
+                false,
+                || serde_json::json!({"op":"TRUNCATE","size":new_size}),
+            );
             let result = if let Some(fh) = fh {
                 // Use file handle if available (ftruncate)
                 let file = {
@@ -272,6 +287,7 @@ impl Filesystem for AgentFSFuse {
                     self.runtime
                         .block_on(async move { file.truncate(new_size).await })
                 } else {
+                    self.events.finish(event, None, None, libc::EBADF);
                     reply.error(libc::EBADF);
                     return;
                 }
@@ -284,6 +300,12 @@ impl Filesystem for AgentFSFuse {
                 })
             };
 
+            self.events.finish(
+                event,
+                None,
+                None,
+                result.as_ref().err().map(error_to_errno).unwrap_or(0),
+            );
             if let Err(e) = result {
                 reply.error(error_to_errno(&e));
                 return;
@@ -489,6 +511,7 @@ impl Filesystem for AgentFSFuse {
         for entry in &entries {
             if offset <= offset_counter {
                 let attr = fillattr(&entry.stats);
+                self.events.remember(ino, entry.name.as_ref(), attr.ino);
 
                 if reply.add(
                     entry.stats.ino as u64,
@@ -522,6 +545,7 @@ impl Filesystem for AgentFSFuse {
         rdev: u32,
         reply: ReplyEntry,
     ) {
+        let event = self.events.entry(req.pid(), "MKNOD", parent, name, None);
         tracing::debug!(
             "FUSE::mknod: parent={}, name={:?}, mode={:o}, rdev={}",
             parent,
@@ -531,6 +555,7 @@ impl Filesystem for AgentFSFuse {
         );
 
         let Some(name_str) = name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -547,9 +572,11 @@ impl Filesystem for AgentFSFuse {
         match result {
             Ok(stats) => {
                 let attr = fillattr(&stats);
+                self.events.finish(event, Some(attr.ino), None, 0);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
                 reply.error(error_to_errno(&e));
             }
         }
@@ -568,6 +595,7 @@ impl Filesystem for AgentFSFuse {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        let event = self.events.entry(req.pid(), "MKDIR", parent, name, None);
         tracing::debug!(
             "FUSE::mkdir: parent={}, name={:?}, mode={:o}",
             parent,
@@ -576,6 +604,7 @@ impl Filesystem for AgentFSFuse {
         );
 
         let Some(name_str) = name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -591,9 +620,11 @@ impl Filesystem for AgentFSFuse {
         match result {
             Ok(stats) => {
                 let attr = fillattr(&stats);
+                self.events.finish(event, Some(attr.ino), None, 0);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
                 reply.error(error_to_errno(&e));
             }
         }
@@ -604,9 +635,11 @@ impl Filesystem for AgentFSFuse {
     /// Verifies the target is a directory and is empty before removal.
     /// Returns `ENOTDIR` if not a directory, `ENOTEMPTY` if not empty.
     fn rmdir(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let event = self.events.entry(req.pid(), "RMDIR", parent, name, None);
         tracing::debug!("FUSE::rmdir: parent={}, name={:?}", parent, name);
 
         let Some(name_str) = name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -619,10 +652,14 @@ impl Filesystem for AgentFSFuse {
 
         match result {
             Ok(()) => {
+                self.events.finish(event, None, None, 0);
                 reply.ok();
                 req.deferred_notifier().inval_entry(parent, name);
             }
-            Err(e) => reply.error(error_to_errno(&e)),
+            Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
+                reply.error(error_to_errno(&e));
+            }
         }
     }
 
@@ -644,6 +681,7 @@ impl Filesystem for AgentFSFuse {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        let event = self.events.entry(req.pid(), "CREATE", parent, name, None);
         tracing::debug!(
             "FUSE::create: parent={}, name={:?}, mode={:o}",
             parent,
@@ -652,6 +690,7 @@ impl Filesystem for AgentFSFuse {
         );
 
         let Some(name_str) = name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -673,9 +712,12 @@ impl Filesystem for AgentFSFuse {
                 let fh = self.alloc_fh();
                 self.open_files.lock().insert(fh, OpenFile { file });
 
+                self.events.finish(event, Some(attr.ino), Some(fh), 0);
+                self.events.opened(attr.ino);
                 reply.created(&TTL, &attr, 0, fh, 0);
             }
             Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
                 reply.error(error_to_errno(&e));
             }
         }
@@ -692,6 +734,9 @@ impl Filesystem for AgentFSFuse {
         target: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        let event = self
+            .events
+            .entry(req.pid(), "SYMLINK", parent, link_name, None);
         tracing::debug!(
             "FUSE::symlink: parent={}, link_name={:?}, target={:?}",
             parent,
@@ -700,11 +745,13 @@ impl Filesystem for AgentFSFuse {
         );
 
         let Some(name_str) = link_name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
 
         let Some(target_str) = target.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -722,9 +769,11 @@ impl Filesystem for AgentFSFuse {
         match result {
             Ok(stats) => {
                 let attr = fillattr(&stats);
+                self.events.finish(event, Some(attr.ino), None, 0);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
                 reply.error(error_to_errno(&e));
             }
         }
@@ -736,12 +785,15 @@ impl Filesystem for AgentFSFuse {
     /// same inode as `ino`. The link count of the inode is incremented.
     fn link(
         &mut self,
-        _req: &Request,
+        req: &Request,
         ino: u64,
         newparent: u64,
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        let event = self
+            .events
+            .entry(req.pid(), "LINK", newparent, newname, None);
         tracing::debug!(
             "FUSE::link: ino={}, newparent={}, newname={:?}",
             ino,
@@ -750,6 +802,7 @@ impl Filesystem for AgentFSFuse {
         );
 
         let Some(name_str) = newname.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -763,9 +816,11 @@ impl Filesystem for AgentFSFuse {
         match result {
             Ok(stats) => {
                 let attr = fillattr(&stats);
+                self.events.finish(event, Some(attr.ino), None, 0);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
                 reply.error(error_to_errno(&e));
             }
         }
@@ -775,9 +830,11 @@ impl Filesystem for AgentFSFuse {
     ///
     /// Gets the file's inode before removal to clean up the path cache.
     fn unlink(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let event = self.events.entry(req.pid(), "UNLINK", parent, name, None);
         tracing::debug!("FUSE::unlink: parent={}, name={:?}", parent, name);
 
         let Some(name_str) = name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -790,10 +847,14 @@ impl Filesystem for AgentFSFuse {
 
         match result {
             Ok(()) => {
+                self.events.finish(event, None, None, 0);
                 reply.ok();
                 req.deferred_notifier().inval_entry(parent, name);
             }
-            Err(e) => reply.error(error_to_errno(&e)),
+            Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
+                reply.error(error_to_errno(&e));
+            }
         }
     }
 
@@ -810,6 +871,13 @@ impl Filesystem for AgentFSFuse {
         _flags: u32,
         reply: ReplyEmpty,
     ) {
+        let event = self.events.entry(
+            req.pid(),
+            "RENAME",
+            parent,
+            name,
+            Some((newparent, newname)),
+        );
         tracing::debug!(
             "FUSE::rename: parent={}, name={:?}, newparent={}, newname={:?}",
             parent,
@@ -819,11 +887,13 @@ impl Filesystem for AgentFSFuse {
         );
 
         let Some(old_name_str) = name.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
 
         let Some(new_name_str) = newname.to_str() else {
+            self.events.finish(event, None, None, libc::EINVAL);
             reply.error(libc::EINVAL);
             return;
         };
@@ -843,12 +913,16 @@ impl Filesystem for AgentFSFuse {
 
         match result {
             Ok(()) => {
+                self.events.finish(event, None, None, 0);
                 reply.ok();
                 let dn = req.deferred_notifier();
                 dn.inval_entry(parent, name);
                 dn.inval_entry(newparent, newname);
             }
-            Err(e) => reply.error(error_to_errno(&e)),
+            Err(e) => {
+                self.events.finish(event, None, None, error_to_errno(&e));
+                reply.error(error_to_errno(&e));
+            }
         }
     }
 
@@ -871,6 +945,7 @@ impl Filesystem for AgentFSFuse {
             Ok(file) => {
                 let fh = self.alloc_fh();
                 self.open_files.lock().insert(fh, OpenFile { file });
+                self.events.opened(ino);
                 reply.opened(fh, 0);
             }
             Err(e) => reply.error(error_to_errno(&e)),
@@ -912,16 +987,17 @@ impl Filesystem for AgentFSFuse {
     /// Writes data using the file handle.
     fn write(
         &mut self,
-        _req: &Request,
-        _ino: u64,
+        req: &Request,
+        ino: u64,
         fh: u64,
         offset: i64,
         data: &[u8],
-        _write_flags: u32,
+        write_flags: u32,
         _flags: i32,
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        let event=self.events.io(req.pid(),ino,Some(fh),write_flags & crate::fuser::consts::FUSE_WRITE_CACHE != 0,||serde_json::json!({"op":"WRITE","offset":offset,"requested_bytes":data.len(),"write_flags":write_flags}));
         tracing::debug!(
             "FUSE::write: fh={}, offset={}, data_len={}",
             fh,
@@ -931,6 +1007,7 @@ impl Filesystem for AgentFSFuse {
         let file = {
             let open_files = self.open_files.lock();
             let Some(open_file) = open_files.get(&fh) else {
+                self.events.finish(event, None, None, libc::EBADF);
                 reply.error(libc::EBADF);
                 return;
             };
@@ -943,6 +1020,12 @@ impl Filesystem for AgentFSFuse {
             .runtime
             .block_on(async move { file.pwrite(offset as u64, &data_vec).await });
 
+        self.events.finish(
+            event,
+            None,
+            None,
+            result.as_ref().err().map(error_to_errno).unwrap_or(0),
+        );
         match result {
             Ok(()) => reply.written(data_len as u32),
             Err(e) => reply.error(error_to_errno(&e)),
@@ -1002,6 +1085,7 @@ impl Filesystem for AgentFSFuse {
         reply: ReplyEmpty,
     ) {
         tracing::debug!("FUSE::release: fh={}", fh);
+        self.events.released(_ino);
         self.open_files.lock().remove(&fh);
         reply.ok();
     }
@@ -1053,6 +1137,7 @@ impl Filesystem for AgentFSFuse {
     /// filesystems (like HostFS), this allows releasing O_PATH file descriptors
     /// that were cached for the inode, preventing file descriptor exhaustion.
     fn forget(&mut self, _req: &Request, ino: u64, nlookup: u64) {
+        self.events.forget(ino);
         tracing::debug!("FUSE::forget: ino={}, nlookup={}", ino, nlookup);
         let fs = self.fs.clone();
         self.runtime.block_on(async move {
@@ -1064,6 +1149,9 @@ impl Filesystem for AgentFSFuse {
     ///
     /// This is an optimization over calling forget() individually for each inode.
     fn batch_forget(&mut self, _req: &Request, nodes: &[fuse_forget_one]) {
+        for node in nodes {
+            self.events.forget(node.nodeid);
+        }
         tracing::debug!("FUSE::batch_forget: {} nodes", nodes.len());
         let fs = self.fs.clone();
         let nodes_vec: Vec<(i64, u64)> =
@@ -1087,6 +1175,7 @@ impl AgentFSFuse {
             runtime,
             open_files: Arc::new(Mutex::new(HashMap::new())),
             next_fh: AtomicU64::new(1),
+            events: Default::default(),
         }
     }
 
@@ -1179,7 +1268,7 @@ pub fn mount(
     opts: FuseMountOptions,
     runtime: Runtime,
 ) -> anyhow::Result<()> {
-    session(fs, opts, runtime)?.run()?;
+    session(fs, opts, runtime, Default::default())?.run()?;
     Ok(())
 }
 
@@ -1187,12 +1276,14 @@ pub(crate) fn session(
     fs: Arc<dyn FileSystem>,
     opts: FuseMountOptions,
     runtime: Runtime,
+    recorder: crate::cmd::workspace::events::Recorder,
 ) -> anyhow::Result<crate::fuser::Session<impl crate::fuser::Filesystem + Send>> {
     // Raise fd limit to hard limit to prevent "too many open files" errors
     // when passthrough filesystems cache O_PATH file descriptors
     maximize_fd_limit();
 
-    let fs = AgentFSFuse::new(fs, runtime);
+    let mut fs = AgentFSFuse::new(fs, runtime);
+    fs.events.recorder = recorder;
 
     let mut mount_opts = vec![
         MountOption::FSName(opts.fsname),

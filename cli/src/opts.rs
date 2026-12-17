@@ -258,6 +258,9 @@ pub enum Command {
         #[arg(long, default_value = "table", value_parser = ["table", "json"])]
         format: String,
     },
+    /// Query file activity on a shared Linux overlay mount.
+    #[cfg(target_os = "linux")]
+    Events(crate::cmd::workspace::events::EventArgs),
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     WorkspaceService,
@@ -265,6 +268,10 @@ pub enum Command {
     /// additional commands. The last member releases the managed mount.
     #[cfg(unix)]
     Exec {
+        /// Disable file event collection and retain writeback caching
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        no_events: bool,
         /// Agent ID or database path
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]
         id_or_path: String,
@@ -291,6 +298,10 @@ pub enum Command {
     },
     /// Mount an agent filesystem using FUSE (or list mounts if no args)
     Mount {
+        /// Disable file event collection and retain writeback caching
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        no_events: bool,
         /// Agent ID or database path (if omitted, lists current mounts)
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]
         id_or_path: Option<String>,
