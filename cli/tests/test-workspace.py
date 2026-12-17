@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import struct
@@ -74,7 +75,12 @@ def manual():
     assert "version" in protocol_error(version=42)
     assert "Stale" in protocol_error(session_id="expired")
     assert "mismatch" in protocol_error(identity={"dev": 0, "ino": 0})
-    assert "agentfs join" in run("exec", "demo", "true", code=1)
+    error = run("exec", db, "qwen", "--prompt", "private", code=1)
+    assert error.splitlines() == [f"Error: DB already mounted or starting: {db}",
+                                  'tips: agentfs join "$DB" qwen'], error
+    unusual = "agent's name; echo"
+    tip = run("exec", "demo", unusual, code=1).splitlines()[-1]
+    assert shlex.split(tip) == ["tips:", "agentfs", "join", "$DB", unusual]
     assert "Failed to execute" in run("join", db, "no-such-test-command", code=1)
     run("join", db, "sh", "-c", "exit 37", code=37)
     for _ in range(100):
@@ -117,6 +123,7 @@ def managed():
     session = info()
     mount = Path(session["mountpoint"])
     assert session["managed"] and mount.is_mount()
+    assert 'tips: agentfs join "$DB" claude' in run("exec", "alias.db", "claude", code=1).splitlines()
     readers = [spawn("join", "--name", name, alias, "sh", "-ec",
                      'test "$(cat file)" = shared; touch "$work/$1"; exec sleep 30', "_", name)
                for name, alias in [("a", "alias.db"), ("b", ".agentfs/demo.db")]]
@@ -153,7 +160,7 @@ def race():
     wait_for(lambda: record.exists() and any(p.poll() is not None for p in starters))
     winner, = [p for p in starters if p.poll() is None]
     loser, = [p for p in starters if p is not winner]
-    assert "agentfs join" in loser.stderr.read()
+    assert 'tips: agentfs join "$DB" sleep' in loser.stderr.read().splitlines()
     wait_for(lambda: len(members()) == 1)
     session = info()
     os.kill(session["pid"], signal.SIGKILL)

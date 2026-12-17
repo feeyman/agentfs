@@ -52,12 +52,21 @@ impl Claim {
             uid(),
             identity.key()
         ))?;
-        let lock = Lock::bind_addr(&address).with_context(|| {
-            format!(
-                "DB already mounted or starting. Use agentfs join \"{}\" COMMAND",
+        // Only a competing mount should suggest join. Keep unrelated bind errors intact.
+        let occupied = || {
+            let command = first
+                .and_then(|f| shlex::try_quote(&f.name).ok())
+                .unwrap_or_else(|| "COMMAND".into());
+            anyhow::anyhow!(
+                "DB already mounted or starting: {}\ntips: agentfs join \"$DB\" {command}",
                 db.display()
             )
-        })?;
+        };
+        let lock = match Lock::bind_addr(&address) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(occupied()),
+            Err(e) => return Err(e).context("Failed to reserve workspace"),
+        };
         let record = identity.record()?;
         let socket = identity.socket()?;
         if record.try_exists()? {
@@ -78,11 +87,9 @@ impl Claim {
                 }
                 Err(e) => return Err(e).context("Could not verify previous service PID"),
             };
-            ensure!(
-                !active,
-                "Workspace service still active. Use agentfs join \"{}\" COMMAND",
-                db.display()
-            );
+            if active {
+                return Err(occupied());
+            }
             if old.managed && old.mountpoint == directory()?.join(format!("mnt-{}", old.session_id))
             {
                 // A service killed with SIGKILL may leave a disconnected FUSE
