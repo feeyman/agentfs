@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[derive(Clone, Default)]
 pub(crate) struct Recorder {
     journal: Option<Arc<Journal>>,
+    pub(crate) mode: EventMode,
     pub(crate) warning: Option<String>,
     members: Arc<Mutex<HashMap<u32, (u64, Member)>>>,
 }
@@ -21,10 +22,17 @@ impl Recorder {
         self.journal.is_some()
     }
 
-    pub(crate) fn start(path: &str, base: &str, mount: &Path, session: &str) -> Self {
-        match Journal::start(path, base, mount, session) {
+    pub(crate) fn start(
+        path: &str,
+        base: &str,
+        mount: &Path,
+        session: &str,
+        mode: EventMode,
+    ) -> Self {
+        match Journal::start(path, base, mount, session, mode) {
             Ok(log) => Self {
                 journal: Some(Arc::new(log)),
+                mode,
                 ..Self::default()
             },
             Err(e) => {
@@ -75,7 +83,10 @@ impl Recorder {
         if cached {
             return unknown("writeback");
         }
-        let Some(mut pid) = tgid(tid) else {
+        // A registered leader is already a TGID. Always recheck its parent
+        // and start time below, even for adjacent writes to the same handle.
+        let leader = self.members.lock().contains_key(&tid);
+        let Some(mut pid) = (if leader { Some(tid) } else { tgid(tid) }) else {
             return unknown("unavailable");
         };
         for depth in 0..64 {

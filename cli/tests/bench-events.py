@@ -44,6 +44,6 @@ def bench(exe, args):
 
 
 old, new = [Path(p).resolve() for p in sys.argv[1:]]
-for label, exe, args in [("fix7.1", old, []), ("disabled", new, ["--no-events"]), ("events", new, [])]:
+for label, exe, args in [("fix7.1", old, []), ("disabled", new, ["--no-events"]), ("cached", new, ["--cached-events"]), ("events", new, [])]:
     rows = [bench(exe, args) for _ in range(3)]
     print(label, "writes/s, p95_us, total_ms_including_fsync, DB_growth, JSONL_bytes", rows, "median", list(map(statistics.median, zip(*rows))))

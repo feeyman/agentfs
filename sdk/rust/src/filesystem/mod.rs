@@ -159,6 +159,14 @@ impl Stats {
 /// already resolved at open time.
 #[async_trait]
 pub trait File: Send + Sync {
+    /// Pin a backing inode while a kernel file handle is outstanding.
+    fn pin(&self) {}
+
+    /// Release a matching pin after the kernel's last use of the handle.
+    async fn unpin(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Read from the file at the given offset (like POSIX pread).
     async fn pread(&self, offset: u64, size: u64) -> Result<Vec<u8>>;
 

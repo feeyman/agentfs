@@ -144,7 +144,7 @@ fn main() {
             command,
             args,
         } => {
-            cmd::workspace::launch(id_or_path, name, command, args, false, false);
+            cmd::workspace::launch(id_or_path, name, command, args, false, Default::default());
         }
         #[cfg(target_os = "linux")]
         Command::Events(options) => {
@@ -164,6 +164,8 @@ fn main() {
         Command::Exec {
             #[cfg(target_os = "linux")]
             no_events,
+            #[cfg(target_os = "linux")]
+            cached_events,
             id_or_path,
             command,
             args,
@@ -177,7 +179,14 @@ fn main() {
                 && encryption.is_none()
                 && id_or_path != ":memory:"
             {
-                cmd::workspace::launch(id_or_path, None, command, args, true, no_events);
+                cmd::workspace::launch(
+                    id_or_path,
+                    None,
+                    command,
+                    args,
+                    true,
+                    cmd::workspace::EventMode::new(no_events, cached_events),
+                );
             }
             let rt = get_runtime();
             if let Err(e) = rt.block_on(cmd::exec::handle_exec_command(
@@ -190,6 +199,8 @@ fn main() {
         Command::Mount {
             #[cfg(target_os = "linux")]
             no_events,
+            #[cfg(target_os = "linux")]
+            cached_events,
             id_or_path,
             mountpoint,
             auto_unmount,
@@ -203,7 +214,7 @@ fn main() {
             (Some(id_or_path), Some(mountpoint)) => {
                 if let Err(e) = cmd::mount(cmd::MountArgs {
                     #[cfg(target_os = "linux")]
-                    no_events,
+                    event_mode: cmd::workspace::EventMode::new(no_events, cached_events),
                     id_or_path,
                     mountpoint,
                     auto_unmount,

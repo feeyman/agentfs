@@ -64,9 +64,25 @@ impl DentryCache {
     }
 }
 
+// FUSE dispatch is serialized. Hold zero-link inodes until the last RELEASE
+// so a new CREATE cannot recycle the backing row of a still-open file.
+#[derive(Default)]
+struct Pins(Mutex<std::collections::HashMap<i64, (usize, bool)>>);
+
+impl Pins {
+    fn defer_unlink(&self, ino: i64) -> bool {
+        if let Some((_, deleted)) = self.0.lock().unwrap().get_mut(&ino) {
+            *deleted = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// A filesystem backed by SQLite
 #[derive(Clone)]
 pub struct AgentFS {
+    pins: Arc<Pins>,
     pool: ConnectionPool,
     chunk_size: usize,
     /// Cache for directory entry lookups (shared across clones)
@@ -78,6 +94,7 @@ pub struct AgentFS {
 /// This struct holds the inode number resolved at open time, allowing
 /// efficient read/write/fsync operations without path lookups.
 pub struct AgentFSFile {
+    pins: Arc<Pins>,
     pool: ConnectionPool,
     ino: i64,
     chunk_size: usize,
@@ -85,6 +102,38 @@ pub struct AgentFSFile {
 
 #[async_trait]
 impl File for AgentFSFile {
+    fn pin(&self) {
+        self.pins.0.lock().unwrap().entry(self.ino).or_default().0 += 1;
+    }
+
+    async fn unpin(&self) -> Result<()> {
+        {
+            let mut pins = self.pins.0.lock().unwrap();
+            let Some((count, _)) = pins.get_mut(&self.ino) else {
+                return Ok(());
+            };
+            *count -= 1;
+            if *count > 0 || !pins.remove(&self.ino).unwrap().1 {
+                return Ok(());
+            }
+        }
+        let conn = self.pool.get_connection().await?;
+        let txn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).await?;
+        // A failed replacement can roll back a tentative unlink.
+        let removed = conn
+            .execute(
+                "DELETE FROM fs_inode WHERE ino = ? AND nlink = 0",
+                (self.ino,),
+            )
+            .await?;
+        if removed == 1 {
+            conn.execute("DELETE FROM fs_data WHERE ino = ?", (self.ino,))
+                .await?;
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
     async fn pread(&self, offset: u64, size: u64) -> Result<Vec<u8>> {
         let conn = self.pool.get_connection().await?;
 
@@ -190,34 +239,23 @@ impl File for AgentFSFile {
 
         let conn = self.pool.get_connection().await?;
         let txn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).await?;
-        // Get current file size
-        let mut stmt = conn
-            .prepare_cached("SELECT size FROM fs_inode WHERE ino = ?")
-            .await?;
-        let mut rows = stmt.query((self.ino,)).await?;
-        let current_size = if let Some(row) = rows.next().await? {
-            row.get_value(0)
-                .ok()
-                .and_then(|v| v.as_integer().copied())
-                .unwrap_or(0) as u64
-        } else {
-            0
-        };
-
         // Write the actual data (sparse gaps are handled by pread which fills
         // missing chunks with zeros, so no need to zero-fill here)
         self.write_data_at_offset_with_conn(&conn, offset, data)
             .await?;
 
         // Update file size and mtime
-        let new_size = std::cmp::max(current_size, offset + data.len() as u64);
+        // Extend in the same UPDATE to avoid a size lookup for every FUSE write.
+        let end = offset + data.len() as u64;
         let dur = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let now_secs = dur.as_secs() as i64;
         let now_nsec = dur.subsec_nanos() as i64;
         let mut stmt = conn
-            .prepare_cached("UPDATE fs_inode SET size = ?, mtime = ?, mtime_nsec = ? WHERE ino = ?")
+            .prepare_cached(
+                "UPDATE fs_inode SET size = max(size, ?), mtime = ?, mtime_nsec = ? WHERE ino = ?",
+            )
             .await?;
-        stmt.execute((new_size as i64, now_secs, now_nsec, self.ino))
+        stmt.execute((end as i64, now_secs, now_nsec, self.ino))
             .await?;
         txn.commit().await?;
 
@@ -444,6 +482,7 @@ impl AgentFS {
         let chunk_size = Self::read_chunk_size(&conn).await?;
 
         let fs = Self {
+            pins: Arc::default(),
             pool,
             chunk_size,
             dentry_cache: Arc::new(DentryCache::new(DENTRY_CACHE_MAX_SIZE)),
@@ -1298,6 +1337,7 @@ impl AgentFS {
         };
 
         let file: BoxedFile = Arc::new(AgentFSFile {
+            pins: self.pins.clone(),
             pool: self.pool.clone(),
             ino,
             chunk_size: self.chunk_size,
@@ -2516,6 +2556,7 @@ impl AgentFS {
         let ino = self.resolve_path(&path).await?.ok_or(FsError::NotFound)?;
 
         Ok(Arc::new(AgentFSFile {
+            pins: self.pins.clone(),
             pool: self.pool.clone(),
             ino,
             chunk_size: self.chunk_size,
@@ -2968,6 +3009,7 @@ impl FileSystem for AgentFS {
         }
 
         Ok(Arc::new(AgentFSFile {
+            pins: self.pins.clone(),
             pool: self.pool.clone(),
             ino,
             chunk_size: self.chunk_size,
@@ -3150,6 +3192,7 @@ impl FileSystem for AgentFS {
         };
 
         let file: BoxedFile = Arc::new(AgentFSFile {
+            pins: self.pins.clone(),
             pool: self.pool.clone(),
             ino,
             chunk_size: self.chunk_size,
@@ -3397,7 +3440,7 @@ impl FileSystem for AgentFS {
 
         // Check if this was the last link to the inode
         let link_count = self.get_link_count(&conn, ino).await?;
-        if link_count == 0 {
+        if link_count == 0 && !self.pins.defer_unlink(ino) {
             // Delete data blocks
             let mut stmt = conn
                 .prepare_cached("DELETE FROM fs_data WHERE ino = ?")
@@ -3663,7 +3706,7 @@ impl FileSystem for AgentFS {
 
                 // Clean up destination inode if no more links
                 let link_count = self.get_link_count(&conn, dst_ino).await?;
-                if link_count == 0 {
+                if link_count == 0 && !self.pins.defer_unlink(dst_ino) {
                     let mut stmt = conn
                         .prepare_cached("DELETE FROM fs_data WHERE ino = ?")
                         .await?;

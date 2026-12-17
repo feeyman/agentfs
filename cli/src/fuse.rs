@@ -125,7 +125,9 @@ impl Filesystem for AgentFSFuse {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> Result<(), libc::c_int> {
         tracing::debug!("FUSE::init");
         // Delayed page-cache requests lose the originating process identity.
-        let writeback = if self.events.recorder.enabled() {
+        let writeback = if self.events.recorder.enabled()
+            && self.events.recorder.mode == crate::cmd::workspace::EventMode::Precise
+        {
             0
         } else {
             FUSE_WRITEBACK_CACHE
@@ -710,6 +712,7 @@ impl Filesystem for AgentFSFuse {
                 let attr = fillattr(&stats);
 
                 let fh = self.alloc_fh();
+                file.pin();
                 self.open_files.lock().insert(fh, OpenFile { file });
 
                 self.events.finish(event, Some(attr.ino), Some(fh), 0);
@@ -944,6 +947,7 @@ impl Filesystem for AgentFSFuse {
         match result {
             Ok(file) => {
                 let fh = self.alloc_fh();
+                file.pin();
                 self.open_files.lock().insert(fh, OpenFile { file });
                 self.events.opened(ino);
                 reply.opened(fh, 0);
@@ -1015,10 +1019,7 @@ impl Filesystem for AgentFSFuse {
         };
 
         let data_len = data.len();
-        let data_vec = data.to_vec();
-        let result = self
-            .runtime
-            .block_on(async move { file.pwrite(offset as u64, &data_vec).await });
+        let result = self.runtime.block_on(file.pwrite(offset as u64, data));
 
         self.events.finish(
             event,
@@ -1086,7 +1087,14 @@ impl Filesystem for AgentFSFuse {
     ) {
         tracing::debug!("FUSE::release: fh={}", fh);
         self.events.released(_ino);
-        self.open_files.lock().remove(&fh);
+        let released = self.open_files.lock().remove(&fh);
+        if let Some(handle) = released {
+            if let Err(e) = self.runtime.block_on(handle.file.unpin()) {
+                tracing::warn!("Could not release backing inode: {e}");
+                reply.error(error_to_errno(&e));
+                return;
+            }
+        }
         reply.ok();
     }
 

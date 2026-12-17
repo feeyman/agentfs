@@ -1,9 +1,11 @@
 """Integration tests for event history on a real Linux FUSE overlay."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import subprocess as sp
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -176,6 +178,102 @@ os.close(fd)
     print("PASS 10000 writes, stable pagination and byte count")
 
 
+def edges():
+    p = mount()
+    try:
+        join("edges", """
+import os
+fd = os.open("gone", os.O_RDWR | os.O_CREAT)
+os.write(fd, b"old")
+os.unlink("gone")
+with open("gone", "wb") as f:
+    f.write(b"new")
+assert os.write(fd, b"x") == 1
+assert os.pread(fd, 4, 0) == b"oldx"
+os.close(fd)
+assert open("gone","rb").read()==b"new"
+os.link("gone", "alias")
+with open("alias","ab") as f:
+    f.write(b"!")
+os.unlink("alias")
+os.mkdir("src")
+os.mkdir("target")
+open("target/data","wb").close()
+try:
+    os.rename("src", "target")
+except OSError:
+    pass
+else:
+    raise AssertionError("unexpected rename success")
+with open("sparse", "w+b",buffering=0) as f:
+    f.write(b'a'*8192)
+    os.pwrite(f.fileno(), b'xyz',4095)
+    assert f.seek(0,2) == 8192
+    os.pwrite(f.fileno(), b'b',16384)
+    f.seek(0)
+    assert f.read()==b'a'*4095+b'xyz'+b'a'*4094+b'\\x00'*8192+b'b'
+""")
+    finally:
+        stop(p)
+    page = events()
+    assert not page["gaps"]
+    rows = page["items"]
+    assert all(r["name"] == "edges" for r in rows)
+    writes = [r for r in rows if r["op"] == "WRITE"]
+    assert writes[0]["object_id"] != writes[1]["object_id"]
+    assert writes[0]["object_id"] == writes[2]["object_id"]
+    assert writes[2]["path"] is None and writes[2]["path_status"] == "unlinked"
+    assert writes[3]["object_id"] == writes[1]["object_id"]
+    assert writes[3]["path_status"] == "ambiguous"
+    failed = [r for r in rows if r["result"] == "error"]
+    assert any(r["op"] == "RENAME" and r["errno"] for r in failed), failed
+    stats, = events("--stat")["items"]
+    assert stats["failed"] == len(failed)
+    assert stats["written_bytes"] == sum(r["written_bytes"] for r in writes if r["result"] == "ok")
+    assert stats["paths"] == len({r[k] for r in rows if r["result"] == "ok"
+                                  for k in ("path","new_path") if r.get(k)})
+    with closing(sqlite3.connect("file:.agentfs/demo.db?mode=ro", uri=True)) as conn:
+        assert not conn.execute("SELECT ino FROM fs_inode WHERE nlink=0").fetchall()
+        assert not conn.execute("SELECT ino FROM fs_data EXCEPT SELECT ino FROM fs_inode").fetchall()
+    print("PASS open unlink, recreate, hard links, failed rename, sparse overwrite and stats")
+
+
+def modes():
+    assert "--cached-events" in cli("exec", "--no-events", "--cached-events", "demo", "true", fail=True)
+    p = mount("--cached-events")
+    try:
+        join("cache", "open('buffered','wb').write(b'data')")
+        assert Path("mnt/buffered").read_bytes() == b"data"
+    finally:
+        stop(p)
+    assert events("--sessions")[-1]["event_mode"] == "cached"
+    data = events("--path", "buffered")["items"]
+    assert data[0]["name"] == "cache"
+    assert sum(r.get("written_bytes",0) for r in data)==4
+    for r in data:
+        if r.get("write_flags",0) & 1:
+            assert r["reason"] == "writeback" and r["agent_id"] is None
+    cli("exec", "--cached-events", "demo", "sh", "-c", "echo done > managed")
+    assert events("--sessions")[-1]["event_mode"] == "cached"
+    assert events("--path", "managed")["items"]
+    print("PASS cached-events on managed and manual mounts")
+
+
+def expired_cursor():
+    p = mount()
+    try:
+        join("expire", "open('expire','wb').write(b'x')")
+    finally:
+        stop(p)
+    after = events("--limit", "1")
+    folder = Path("state/agentfs/events", after["workspace_id"], after["session_id"])
+    file, = folder.glob("*.jsonl")
+    file.unlink()
+    assert events()["status"] == "incomplete"
+    assert "Cursor expired" in cli("events", "demo", "--after", after["next_cursor"], fail=True)
+    print("PASS expired cursor reports recoverable history gap")
+
+
 def lifecycle():
     p = mount("--no-events")
     try:
@@ -211,8 +309,11 @@ with tempfile.TemporaryDirectory() as work:
     record = Path(f"/tmp/agentfs-workspaces-{os.geteuid()}/{db.st_dev}-{db.st_ino}.json")
     try:
         history()
+        edges()
+        modes()
         lifecycle()
         ceph_simulation()
         large_history()
+        expired_cursor()
     finally:
         os.chdir("/")

@@ -21,6 +21,27 @@ use tokio::{
     time::timeout,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventMode {
+    #[default]
+    Precise,
+    Cached,
+    Off,
+}
+
+impl EventMode {
+    pub fn new(disabled: bool, cached: bool) -> Self {
+        if disabled {
+            Self::Off
+        } else if cached {
+            Self::Cached
+        } else {
+            Self::Precise
+        }
+    }
+}
+
 const VERSION: u32 = 1;
 const WAIT: Duration = Duration::from_secs(10);
 const INACTIVE: &str =

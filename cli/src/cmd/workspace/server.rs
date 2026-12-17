@@ -223,7 +223,7 @@ pub fn service() -> Result<()> {
         socket.peer_cred()?.uid() == uid(),
         "Workspace user mismatch"
     );
-    let (path, identity, name, no_events): (String, Identity, String, bool) =
+    let (path, identity, name, event_mode): (String, Identity, String, EventMode) =
         rt.block_on(receive(&mut socket))?;
     let session_id = Uuid::new_v4().to_string();
     let mountpoint = directory()?.join(format!("mnt-{session_id}"));
@@ -232,7 +232,7 @@ pub fn service() -> Result<()> {
     let result = super::super::mount::mount_fuse(
         MountArgs {
             id_or_path: path,
-            no_events,
+            event_mode,
             mountpoint: mountpoint.clone(),
             auto_unmount: false,
             allow_other: false,

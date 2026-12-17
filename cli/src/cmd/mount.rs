@@ -34,7 +34,7 @@ const DEFAULT_NFS_PORT: u32 = 11111;
 #[derive(Debug, Clone)]
 pub struct MountArgs {
     #[cfg(target_os = "linux")]
-    pub no_events: bool,
+    pub event_mode: super::workspace::EventMode,
     /// The agent filesystem ID or path.
     pub id_or_path: String,
     /// The mountpoint path.
@@ -188,12 +188,15 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
             .map(|f| f.session_id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let recorder = match &base {
-            Some(base) if !args.no_events && claim.is_some() => {
+            Some(base)
+                if args.event_mode != super::workspace::EventMode::Off && claim.is_some() =>
+            {
                 super::workspace::events::Recorder::start(
                     &live_path,
                     base,
                     &live_mount,
                     &session_id,
+                    args.event_mode,
                 )
             }
             _ => Default::default(),

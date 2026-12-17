@@ -101,7 +101,13 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(super) fn start(path: &str, base: &str, mount: &Path, session: &str) -> Result<Self> {
+    pub(super) fn start(
+        path: &str,
+        base: &str,
+        mount: &Path,
+        session: &str,
+        mode: EventMode,
+    ) -> Result<Self> {
         let root = root()?;
         let base = fs::canonicalize(base)?;
         // Resolve existing ancestors before creating any directory.
@@ -124,7 +130,7 @@ impl Journal {
         let initial = dir.join("00000000000000000001.jsonl");
         let file = create(&initial)?;
         prune(&work, &initial)?;
-        let meta = json!({"version":1,"workspace_id":id,"session_id":session,"db":db,"base":base,"started_at":now()});
+        let meta = json!({"version":1,"workspace_id":id,"session_id":session,"db":db,"base":base,"event_mode":mode,"started_at":now()});
         publish(&dir, "session.json", &meta)?;
         let (tx, rx) = mpsc::sync_channel::<(u64, Value)>(8192);
         let (finish, done) = mpsc::channel();
