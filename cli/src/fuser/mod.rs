@@ -270,6 +270,10 @@ pub trait Filesystem {
     fn batch_writes(&self) -> bool {
         false
     }
+    /// Yield and retry a nonblocking read before draining pending writes.
+    fn retry_writes(&self) -> bool {
+        false
+    }
     fn drain_writes(&mut self) {}
 
     /// Initialize filesystem.

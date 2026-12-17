@@ -89,10 +89,12 @@ pub struct AgentFS {
     dentry_cache: Arc<DentryCache>,
 }
 
+const MAX_GROUP: usize = 8;
+
 pub(crate) struct WriteStatements {
     local_tx: Option<(turso::Statement, turso::Statement)>,
     insert: turso::Statement,
-    group: Option<turso::Statement>,
+    groups: [Option<turso::Statement>; MAX_GROUP - 1],
     update: turso::Statement,
 }
 
@@ -113,8 +115,25 @@ impl WriteStatements {
             local_tx: None,
             insert,
             update,
-            group: None,
+            groups: Default::default(),
         })
+    }
+
+    // Cache one statement per arity for both contiguous and independent writes.
+    async fn insert_group(&mut self, conn: &Connection, values: Vec<Value>) -> Result<()> {
+        let count = values.len() / 3;
+        debug_assert!((2..=MAX_GROUP).contains(&count));
+        let slot = &mut self.groups[count - 2];
+        if slot.is_none() {
+            let sql = format!(
+                "INSERT INTO fs_data (ino, chunk_index, data) VALUES {}
+                     ON CONFLICT(ino, chunk_index) DO UPDATE SET data=excluded.data",
+                vec!["(?, ?, ?)"; count].join(",")
+            );
+            *slot = Some(conn.prepare_cached(sql).await?);
+        }
+        slot.as_mut().unwrap().execute(values).await?;
+        Ok(())
     }
 }
 
@@ -438,10 +457,9 @@ impl AgentFSFile {
             Some(stmts) => stmts,
             None => WriteStatements::prepare(&conn).await?,
         };
-        // Reuse BEGIN and COMMIT only for a local, unbatched write.
-        // Batches retain the confirmed-rollback isolation path.
-        let local =
-            writes.len() == 1 && writes[0].0.pool.database().is_some() && conn.is_autocommit()?;
+        // Local writes share prepared transaction control on this connection.
+        // Use the Turso wrapper for sync databases or pending transaction cleanup.
+        let local = writes[0].0.pool.database().is_some() && conn.is_autocommit()?;
         if local && statements.local_tx.is_none() {
             statements.local_tx = Some((
                 conn.prepare("BEGIN IMMEDIATE").await?,
@@ -471,21 +489,18 @@ impl AgentFSFile {
         } else {
             Some(Transaction::new_unchecked(conn, TransactionBehavior::Immediate).await?)
         };
-        for &(file, offset, data) in writes {
-            if data.is_empty() {
-                continue;
-            }
-            if let Err(err) = file
-                .write_in_transaction(conn, statements, offset, data)
-                .await
-            {
-                if let Some(txn) = txn {
-                    txn.rollback().await?;
-                } else {
-                    conn.execute("ROLLBACK", ()).await?;
+        let result = Self::write_rows(conn, statements, writes).await;
+        if let Err(err) = result {
+            if let Some(txn) = txn {
+                txn.rollback().await?;
+            } else {
+                conn.execute("ROLLBACK", ()).await?;
+                // Never replay unless this connection has left its transaction.
+                if !conn.is_autocommit()? {
+                    return Err(Error::Internal("write rollback incomplete".into()));
                 }
-                return Ok(Err(err));
             }
+            return Ok(Err(err));
         }
         if let Some(txn) = txn {
             txn.commit().await?;
@@ -493,6 +508,46 @@ impl AgentFSFile {
             statements.local_tx.as_mut().unwrap().1.execute(()).await?;
         }
         Ok(Ok(()))
+    }
+
+    async fn write_rows(
+        conn: &Connection,
+        statements: &mut WriteStatements,
+        writes: &[(&Self, u64, &[u8])],
+    ) -> Result<()> {
+        // Only independent, complete chunks can move ahead of the other
+        // inode updates. Preserve request order for repeated inodes and RMW.
+        if (2..=MAX_GROUP).contains(&writes.len())
+            && writes.iter().enumerate().all(|(i, &(file, offset, data))| {
+                !data.is_empty()
+                    && data.len() == file.chunk_size
+                    && offset % file.chunk_size as u64 == 0
+                    && offset <= i64::MAX as u64 - data.len() as u64
+                    && !writes[..i]
+                        .iter()
+                        .any(|(prior, _, _)| prior.ino == file.ino)
+            })
+        {
+            let mut values = Vec::with_capacity(writes.len() * 3);
+            for &(file, offset, data) in writes {
+                values.push(Value::Integer(file.ino));
+                values.push(Value::Integer((offset / file.chunk_size as u64) as i64));
+                values.push(Value::Blob(data.to_vec()));
+            }
+            statements.insert_group(conn, values).await?;
+            for &(file, offset, data) in writes {
+                file.update_metadata(statements, offset as i64 + data.len() as i64)
+                    .await?;
+            }
+        } else {
+            for &(file, offset, data) in writes {
+                if !data.is_empty() {
+                    file.write_in_transaction(conn, statements, offset, data)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn write_in_transaction(
@@ -511,7 +566,10 @@ impl AgentFSFile {
         self.write_data_at_offset_with_conn(conn, statements, offset, data)
             .await?;
 
-        // Update file size and mtime
+        self.update_metadata(statements, end).await
+    }
+
+    async fn update_metadata(&self, statements: &mut WriteStatements, end: i64) -> Result<()> {
         // Extend in the same UPDATE to avoid a size lookup for every FUSE write.
         let dur = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let now_secs = dur.as_secs() as i64;
@@ -550,18 +608,9 @@ impl AgentFSFile {
 
             // Use one bounded statement for aligned runs. Partial edges
             // still merge with the old chunk using the scalar path below.
-            const GROUP: usize = 8;
-            if offset_in_chunk == 0 && (data.len() - written) / self.chunk_size >= GROUP {
-                if statements.group.is_none() {
-                    let sql = format!(
-                        "INSERT INTO fs_data (ino, chunk_index, data) VALUES {}
-                         ON CONFLICT(ino, chunk_index) DO UPDATE SET data=excluded.data",
-                        ["(?, ?, ?)"; GROUP].join(",")
-                    );
-                    statements.group = Some(conn.prepare_cached(sql).await?);
-                }
-                let mut values = Vec::with_capacity(GROUP * 3);
-                for i in 0..GROUP {
+            if offset_in_chunk == 0 && (data.len() - written) / self.chunk_size >= MAX_GROUP {
+                let mut values = Vec::with_capacity(MAX_GROUP * 3);
+                for i in 0..MAX_GROUP {
                     values.push(Value::Integer(self.ino));
                     values.push(Value::Integer(chunk_index + i as i64));
                     values.push(Value::Blob(
@@ -569,7 +618,7 @@ impl AgentFSFile {
                     ));
                     written += self.chunk_size;
                 }
-                statements.group.as_mut().unwrap().execute(values).await?;
+                statements.insert_group(conn, values).await?;
                 continue;
             }
 

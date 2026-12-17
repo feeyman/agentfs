@@ -215,6 +215,10 @@ impl<FS: Filesystem> Session<FS> {
                     }
                 }
                 Err(err) if batch && err.kind() == io::ErrorKind::WouldBlock => {
+                    if self.filesystem.retry_writes() {
+                        std::thread::yield_now();
+                        continue;
+                    }
                     self.filesystem.drain_writes();
                     let mut fds = [PollFd::new(&self.ch, PollFlags::IN)];
                     if let Err(err) = poll(&mut fds, None) {

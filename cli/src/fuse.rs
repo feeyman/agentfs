@@ -100,6 +100,9 @@ struct OpenFile {
 }
 
 const MAX_BATCH: usize = 8;
+// Only retry a dry nonblocking read while a small batch is forming.
+// Start the budget once, never extend it for subsequent arrivals.
+const BATCH_GRACE: Duration = Duration::from_micros(12);
 const MAX_BATCH_WRITE: usize = 64 * 1024;
 
 // A second open file need not be an active writer. Use the kernel TID
@@ -108,14 +111,35 @@ const MAX_BATCH_WRITE: usize = 64 * 1024;
 struct Writers {
     last: Option<u32>,
     remaining: usize,
+    recent: [u32; MAX_BATCH],
 }
 
 impl Writers {
+    fn awaiting_peers(&self, pending: usize) -> bool {
+        if !(1..4).contains(&pending) {
+            return false;
+        }
+        // A recent TID can already be idle, so this is only a hint.
+        pending
+            < self
+                .recent
+                .iter()
+                .enumerate()
+                .filter(|(i, tid)| !self.recent[..*i].contains(tid))
+                .count()
+    }
+
     fn observe(&mut self, tid: u32) -> bool {
         if self.last.replace(tid).is_some_and(|last| last != tid) {
             self.remaining = MAX_BATCH;
         } else {
             self.remaining = self.remaining.saturating_sub(1);
+        }
+        if self.remaining > 0 {
+            self.recent.rotate_right(1);
+            self.recent[0] = tid;
+        } else {
+            self.recent = [tid; MAX_BATCH];
         }
         self.remaining > 0
     }
@@ -132,6 +156,7 @@ struct PendingWrite {
 struct AgentFSFuse {
     batch: bool,
     pending: Vec<PendingWrite>,
+    deadline: Option<std::time::Instant>,
     buffers: [Vec<u8>; MAX_BATCH],
     writers: Writers,
     counts: Option<[u64; MAX_BATCH + 1]>,
@@ -149,10 +174,18 @@ impl Filesystem for AgentFSFuse {
         self.writers.remaining > 0
     }
 
+    fn retry_writes(&self) -> bool {
+        self.writers.awaiting_peers(self.pending.len())
+            && self
+                .deadline
+                .is_some_and(|end| std::time::Instant::now() < end)
+    }
+
     fn drain_writes(&mut self) {
         if self.pending.is_empty() {
             return;
         }
+        self.deadline = None;
         if let Some(counts) = &mut self.counts {
             counts[self.pending.len()] += 1;
         }
@@ -1125,6 +1158,9 @@ impl Filesystem for AgentFSFuse {
             let mut owned = std::mem::take(&mut self.buffers[self.pending.len()]);
             owned.clear();
             owned.extend_from_slice(data);
+            if self.pending.is_empty() {
+                self.deadline = Some(std::time::Instant::now() + BATCH_GRACE);
+            }
             self.pending.push(PendingWrite {
                 file,
                 offset: offset as u64,
@@ -1314,6 +1350,7 @@ impl AgentFSFuse {
             events: Default::default(),
             batch: false,
             pending: Vec::with_capacity(MAX_BATCH),
+            deadline: None,
             buffers: Default::default(),
             writers: Writers::default(),
             counts: None,
@@ -1469,6 +1506,28 @@ pub(crate) fn session(
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[test]
+    fn retry_only_for_missing_peers_in_small_batches() {
+        let mut writers = Writers::default();
+        writers.observe(11);
+        assert!(!writers.awaiting_peers(1));
+        writers.observe(12);
+        assert!(!writers.awaiting_peers(0));
+        assert!(writers.awaiting_peers(1));
+        assert!(!writers.awaiting_peers(2));
+        writers.observe(13);
+        assert!(writers.awaiting_peers(2));
+        assert!(!writers.awaiting_peers(3));
+        writers.observe(14);
+        writers.observe(15);
+        assert!(writers.awaiting_peers(3));
+        assert!(!writers.awaiting_peers(4));
+        for _ in 0..MAX_BATCH {
+            writers.observe(15);
+        }
+        assert!(!writers.awaiting_peers(1));
+    }
 
     #[test]
     fn only_mixed_writer_threads_enable_batching() {

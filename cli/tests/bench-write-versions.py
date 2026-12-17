@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,13 +36,16 @@ print(json.dumps([round(elapsed,3), round(lat[(total*95+99)//100-1]/1000,3)]))
 """
 
 
-def run(exe, original, flags, n, size, total, sync):
+def run(exe, original, flags, n, size, total, sync, *, batch_stats=False):
     with tempfile.TemporaryDirectory() as w:
         base = Path(w, "base")
         base.mkdir()
         env = dict(os.environ, HOME=w, XDG_STATE_HOME=w + "/state")
         for key in ("AGENTFS_WRITE_BATCH", "AGENTFS_WRITE_BATCH_STATS"):
             env.pop(key, None)
+
+        if batch_stats:
+            env.update(AGENTFS_WRITE_BATCH="1", AGENTFS_WRITE_BATCH_STATS="1")
 
         def cli(*args):
             p = subprocess.run(
@@ -140,6 +144,14 @@ def run(exe, original, flags, n, size, total, sync):
             raise RuntimeError("misattributed writeback")
         if "--no-events" in flags and events:
             raise RuntimeError("events recorded while disabled")
+        if batch_stats:
+            counts = re.search(rb"batch counts (\[.*\])", err)
+            if not counts:
+                raise RuntimeError("missing batch statistics")
+            hist = json.loads(counts[1])
+            if sum(i * v for i, v in enumerate(hist)) != total:
+                raise RuntimeError(f"incomplete batch statistics {hist}")
+            return elapsed, p95, sum(hist)
         return elapsed, p95, len(events), sum(not e.get("name") for e in events)
 
 
