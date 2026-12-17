@@ -14,7 +14,7 @@ pub(crate) struct Recorder {
     journal: Option<Arc<Journal>>,
     pub(crate) mode: EventMode,
     pub(crate) warning: Option<String>,
-    members: Arc<Mutex<HashMap<u32, (u64, Member)>>>,
+    members: Arc<Mutex<HashMap<u32, (u64, Arc<Member>)>>>,
 }
 
 impl Recorder {
@@ -56,7 +56,7 @@ impl Recorder {
             return true;
         }
         let mut members = self.members.lock();
-        members.insert(member.pid, (ticks, member.clone()));
+        members.insert(member.pid, (ticks, Arc::new(member.clone())));
         self.log(json!({"kind":"member","op":"JOIN","member":member,"start_ticks":ticks}));
         true
     }
@@ -78,8 +78,8 @@ impl Recorder {
         }
     }
 
-    fn actor(&self, tid: u32, cached: bool) -> Value {
-        let unknown = |reason: &str| json!({"pid":tid,"agent_id":null,"name":null,"attribution":"unknown","reason":reason});
+    fn identify(&self, tid: u32, cached: bool) -> Actor {
+        let unknown = |reason| Actor::Unknown(tid, reason);
         if cached {
             return unknown("writeback");
         }
@@ -97,9 +97,13 @@ impl Recorder {
                 if *expected != ticks || parent != m.launcher_pid {
                     return unknown("pid_reused");
                 }
-                return json!({"pid":tid, "member_pid":pid, "start_ticks":ticks, "depth":depth,
-                    "agent_id":m.agent_id,"name":m.name,"reason":null,
-                    "attribution":if depth==0 {"direct"} else {"descendant"}});
+                return Actor::Member {
+                    tid,
+                    pid,
+                    ticks,
+                    depth,
+                    member: Arc::clone(m),
+                };
             }
             if parent <= 1 {
                 return unknown("unregistered");
@@ -107,6 +111,69 @@ impl Recorder {
             pid = parent;
         }
         unknown("ambiguous")
+    }
+}
+
+enum Actor {
+    Unknown(u32, &'static str),
+    Member {
+        tid: u32,
+        pid: u32,
+        ticks: u64,
+        depth: u32,
+        member: Arc<Member>,
+    },
+}
+
+impl Actor {
+    fn json(self) -> Value {
+        match self {
+            Self::Unknown(tid, reason) => {
+                json!({"pid":tid,"agent_id":null,"name":null,"attribution":"unknown","reason":reason})
+            }
+            Self::Member {
+                tid,
+                pid,
+                ticks,
+                depth,
+                member,
+            } => json!({
+                "pid":tid,"member_pid":pid,"start_ticks":ticks,"depth":depth,
+                "agent_id":member.agent_id,"name":member.name,"reason":null,
+                "attribution":if depth == 0 { "direct" } else { "descendant" }
+            }),
+        }
+    }
+}
+
+pub(crate) struct WriteEvent {
+    actor: Actor,
+    inode: u64,
+    fh: u64,
+    offset: i64,
+    len: usize,
+    flags: u32,
+    path: std::result::Result<String, &'static str>,
+    object_id: Arc<str>,
+}
+
+impl WriteEvent {
+    fn json(self, errno: i32) -> Value {
+        let mut row = self.actor.json();
+        row["kind"] = json!("file");
+        row["op"] = json!("WRITE");
+        row["path_status"] = json!(self.path.as_ref().err().copied().unwrap_or("known"));
+        row["path"] = json!(self.path.ok());
+        row["fh"] = json!(self.fh);
+        row["inode"] = json!(self.inode);
+        row["object_id"] = json!(&*self.object_id);
+        row["offset"] = json!(self.offset);
+        row["write_flags"] = json!(self.flags);
+        row["requested_bytes"] = json!(self.len);
+        row["written_bytes"] = json!(if errno == 0 { self.len } else { 0 });
+        row["result"] = json!(if errno == 0 { "ok" } else { "error" });
+        row["errno"] = json!(errno);
+        row
     }
 }
 
@@ -136,7 +203,7 @@ fn tgid(tid: u32) -> Option<u32> {
 // therefore updates all descendant paths without visiting the mounted tree.
 #[derive(Default)]
 struct Object {
-    id: String,
+    id: Arc<str>,
     names: Vec<(u64, String)>,
     handles: usize,
 }
@@ -151,7 +218,7 @@ pub(crate) struct Capture {
 impl Capture {
     fn object(&mut self, ino: u64) -> &mut Object {
         self.objects.entry(ino).or_insert_with(|| Object {
-            id: Uuid::new_v4().to_string(),
+            id: Uuid::new_v4().to_string().into(),
             ..Object::default()
         })
     }
@@ -251,7 +318,7 @@ impl Capture {
         }
         let key = (parent, name.to_string_lossy().into_owned());
         let target = dest.and_then(|(p, n)| Some((p, n.to_str()?.to_owned())));
-        let mut row = self.recorder.actor(tid, false);
+        let mut row = self.recorder.identify(tid, false).json();
         row["op"] = json!(op);
         row["path"] = json!(name.to_str().and_then(|n| self.child(parent, n)));
         row["path_status"] = json!(if row["path"].is_null() {
@@ -265,13 +332,46 @@ impl Capture {
                 .entries
                 .get(&(*p, n.clone()))
                 .and_then(|i| self.objects.get(i))
-                .map(|o| &o.id));
+                .map(|o| &*o.id));
         }
         Some(Change {
             row,
             key: Some(key),
             target,
         })
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        tid: u32,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        len: usize,
+        flags: u32,
+    ) -> Option<WriteEvent> {
+        self.recorder.journal.as_ref()?;
+        let actor = self
+            .recorder
+            .identify(tid, flags & crate::fuser::consts::FUSE_WRITE_CACHE != 0);
+        let path = self.path(ino);
+        let object_id = self.object(ino).id.clone();
+        Some(WriteEvent {
+            actor,
+            inode: ino,
+            fh,
+            offset,
+            len,
+            flags,
+            path,
+            object_id,
+        })
+    }
+
+    pub(crate) fn finish_write(&self, event: Option<WriteEvent>, errno: i32) {
+        if let (Some(journal), Some(event)) = (&self.recorder.journal, event) {
+            journal.push_write(event, errno);
+        }
     }
 
     pub(crate) fn io(
@@ -285,7 +385,7 @@ impl Capture {
         if !self.recorder.enabled() {
             return None;
         }
-        let mut row = self.recorder.actor(tid, cached);
+        let mut row = self.recorder.identify(tid, cached).json();
         row.as_object_mut()?
             .extend(details().as_object_mut().map(std::mem::take)?);
         let path = self.path(ino);
@@ -320,19 +420,12 @@ impl Capture {
             .or_else(|| self.entries.get(key.as_ref()?).copied());
         row["kind"] = json!("file");
         row["inode"] = json!(ino);
-        row["object_id"] = json!(ino.map(|i| self.object(i).id.clone()));
+        row["object_id"] = json!(ino.map(|i| &*self.object(i).id));
         if fh.is_some() {
             row["fh"] = json!(fh);
         }
         row["result"] = json!(if errno == 0 { "ok" } else { "error" });
         row["errno"] = json!(errno);
-        if row["op"] == "WRITE" {
-            row["written_bytes"] = if errno == 0 {
-                row["requested_bytes"].clone()
-            } else {
-                json!(0)
-            };
-        }
         if let Some(key) = key.filter(|_| errno == 0) {
             match row["op"].as_str() {
                 Some("UNLINK" | "RMDIR") => self.unlink(&key),
@@ -381,8 +474,11 @@ mod tests {
             started_at: String::new(),
             status: "online".into(),
         };
-        recorder.members.lock().insert(pid, (ticks + 1, member));
-        assert_eq!(recorder.actor(pid, false)["reason"], "pid_reused");
-        assert_eq!(recorder.actor(pid, true)["reason"], "writeback");
+        recorder
+            .members
+            .lock()
+            .insert(pid, (ticks + 1, Arc::new(member)));
+        assert_eq!(recorder.identify(pid, false).json()["reason"], "pid_reused");
+        assert_eq!(recorder.identify(pid, true).json()["reason"], "writeback");
     }
 }

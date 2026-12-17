@@ -91,8 +91,15 @@ fn prune(dir: &Path, current: &Path) -> Result<()> {
     Ok(())
 }
 
+enum Record {
+    Other(Value),
+    Write(WriteEvent, i32),
+}
+
+type Queued = (u64, chrono::DateTime<chrono::Utc>, Record);
+
 pub(crate) struct Journal {
-    tx: Option<mpsc::SyncSender<(u64, Value)>>,
+    tx: Option<mpsc::SyncSender<Queued>>,
     next: Mutex<u64>,
     done: Mutex<mpsc::Receiver<u64>>,
     failed: Arc<AtomicBool>,
@@ -132,7 +139,7 @@ impl Journal {
         prune(&work, &initial)?;
         let meta = json!({"version":1,"workspace_id":id,"session_id":session,"db":db,"base":base,"event_mode":mode,"started_at":now()});
         publish(&dir, "session.json", &meta)?;
-        let (tx, rx) = mpsc::sync_channel::<(u64, Value)>(8192);
+        let (tx, rx) = mpsc::sync_channel::<Queued>(8192);
         let (finish, done) = mpsc::channel();
         let failed = Arc::new(AtomicBool::new(false));
         let lost = AtomicU64::new(0);
@@ -149,7 +156,12 @@ impl Journal {
             .name("agentfs-events".into())
             .spawn(move || {
                 let mut last = 0;
-                for (seq, row) in rx {
+                for (seq, time, record) in rx {
+                    let mut row = match record {
+                        Record::Other(row) => row,
+                        Record::Write(event, errno) => event.json(errno),
+                    };
+                    row["time"] = json!(time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
                     if let Err(e) = sink.append(seq, row) {
                         error.store(true, Ordering::Release);
                         eprintln!("Event writer failed: {e:#}");
@@ -173,18 +185,29 @@ impl Journal {
         Ok(journal)
     }
 
-    pub(super) fn push(&self, mut row: Value) {
+    pub(super) fn push(&self, row: Value) {
+        let oversized = ["path", "new_path"]
+            .iter()
+            .any(|k| row[*k].as_str().is_some_and(|s| s.len() > 8192));
+        self.enqueue(Record::Other(row), oversized);
+    }
+
+    pub(super) fn push_write(&self, event: WriteEvent, errno: i32) {
+        let oversized = event.path.as_ref().is_ok_and(|s| s.len() > 8192);
+        self.enqueue(Record::Write(event, errno), oversized);
+    }
+
+    fn enqueue(&self, record: Record, oversized: bool) {
         let mut seq = self.next.lock();
         *seq += 1;
-        row["time"] = json!(now());
-        if ["path", "new_path"]
-            .iter()
-            .any(|k| row[*k].as_str().is_some_and(|s| s.len() > 8192))
+        if oversized
+            || self
+                .tx
+                .as_ref()
+                .unwrap()
+                .try_send((*seq, chrono::Utc::now(), record))
+                .is_err()
         {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if self.tx.as_ref().unwrap().try_send((*seq, row)).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }

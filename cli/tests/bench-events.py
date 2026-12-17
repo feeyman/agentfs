@@ -1,4 +1,4 @@
-"""Compare two CLI binaries with isolated temporary DBs and event directories."""
+"""Compare Fix7.1, current and optionally prior CLI binaries on temporary mounts."""
 import json
 import os
 import statistics
@@ -43,7 +43,15 @@ def bench(exe, args):
         return data + [size()-before, sum(p.stat().st_size for p in Path(w, "state").rglob("*.jsonl"))]
 
 
-old, new = [Path(p).resolve() for p in sys.argv[1:]]
-for label, exe, args in [("fix7.1", old, []), ("disabled", new, ["--no-events"]), ("cached", new, ["--cached-events"]), ("events", new, [])]:
-    rows = [bench(exe, args) for _ in range(3)]
-    print(label, "writes/s, p95_us, total_ms_including_fsync, DB_growth, JSONL_bytes", rows, "median", list(map(statistics.median, zip(*rows))))
+old, new, *prior = [Path(p).resolve() for p in sys.argv[1:]]
+modes = [("fix7.1", old, []), ("disabled", new, ["--no-events"]),
+         ("cached", new, ["--cached-events"]), ("events", new, [])]
+if prior:
+    modes += [("prior-events", prior[0], []), ("prior-cached", prior[0], ["--cached-events"])]
+samples = {label: [] for label, *_ in modes}
+for round_num in range(5):
+    for label, exe, args in (modes if round_num % 2 == 0 else reversed(modes)):
+        samples[label].append(bench(exe, args))
+for label, rows in samples.items():
+    print(label, "writes/s, p95_us, total_ms_including_fsync, DB_growth, JSONL_bytes",
+          rows, "median", list(map(statistics.median, zip(*rows))))

@@ -1001,7 +1001,9 @@ impl Filesystem for AgentFSFuse {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let event=self.events.io(req.pid(),ino,Some(fh),write_flags & crate::fuser::consts::FUSE_WRITE_CACHE != 0,||serde_json::json!({"op":"WRITE","offset":offset,"requested_bytes":data.len(),"write_flags":write_flags}));
+        let event = self
+            .events
+            .write(req.pid(), ino, fh, offset, data.len(), write_flags);
         tracing::debug!(
             "FUSE::write: fh={}, offset={}, data_len={}",
             fh,
@@ -1011,7 +1013,7 @@ impl Filesystem for AgentFSFuse {
         let file = {
             let open_files = self.open_files.lock();
             let Some(open_file) = open_files.get(&fh) else {
-                self.events.finish(event, None, None, libc::EBADF);
+                self.events.finish_write(event, libc::EBADF);
                 reply.error(libc::EBADF);
                 return;
             };
@@ -1021,10 +1023,8 @@ impl Filesystem for AgentFSFuse {
         let data_len = data.len();
         let result = self.runtime.block_on(file.pwrite(offset as u64, data));
 
-        self.events.finish(
+        self.events.finish_write(
             event,
-            None,
-            None,
             result.as_ref().err().map(error_to_errno).unwrap_or(0),
         );
         match result {

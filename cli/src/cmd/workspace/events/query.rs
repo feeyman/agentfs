@@ -124,6 +124,48 @@ impl EventArgs {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct WriteCount {
+    requests: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct WriteAttribution {
+    attributed: WriteCount,
+    writeback: WriteCount,
+    other_unknown: WriteCount,
+}
+
+impl WriteAttribution {
+    fn update(&mut self, row: &Value) {
+        if row["op"] != "WRITE" || row["result"] != "ok" {
+            return;
+        }
+        let count = if row["reason"] == "writeback" {
+            &mut self.writeback
+        } else if row["agent_id"].is_string() {
+            &mut self.attributed
+        } else {
+            &mut self.other_unknown
+        };
+        count.requests += 1;
+        count.bytes += row["written_bytes"].as_u64().unwrap_or(0);
+    }
+
+    fn percent(&self) -> Option<f64> {
+        let bytes = self.attributed.bytes + self.writeback.bytes + self.other_unknown.bytes;
+        (bytes > 0).then(|| 100.0 * self.attributed.bytes as f64 / bytes as f64)
+    }
+
+    fn json(&self, mode: &Value) -> Value {
+        json!({"scope":"matching_recorded_successful_fuse_writes",
+               "event_mode":mode,
+               "attributed":self.attributed,"unknown_writeback":self.writeback,
+               "other_unknown":self.other_unknown,"attributed_bytes_percent":self.percent()})
+    }
+}
+
 #[derive(Default)]
 struct Stat {
     name: String,
@@ -365,6 +407,11 @@ pub fn events(opts: EventArgs) -> Result<()> {
         sessions.iter().any(|s| s["session_id"] == sid),
         "Session not found in this workspace"
     );
+    let mode = sessions
+        .iter()
+        .find(|s| s["session_id"] == sid)
+        .map(|s| s["event_mode"].clone())
+        .unwrap_or(Value::Null);
     let dir = work.join(&sid);
     let current = active.as_ref().filter(|a| a.0 == sid);
     ensure!(
@@ -413,6 +460,7 @@ pub fn events(opts: EventArgs) -> Result<()> {
         let end = read(&dir.join("end.json")).ok();
         let running = live_info.is_some() && end.is_none();
         let previous_gaps = gaps.len();
+        let mut attribution = WriteAttribution::default();
         let mut counts = BTreeMap::<String, Stat>::new();
         let mut items = VecDeque::new();
         let mut more = false;
@@ -427,6 +475,7 @@ pub fn events(opts: EventArgs) -> Result<()> {
                 return;
             }
             if opts.stat {
+                attribution.update(&row);
                 counts
                     .entry(row["agent_id"].as_str().unwrap_or("unknown").into())
                     .or_default()
@@ -512,11 +561,12 @@ pub fn events(opts: EventArgs) -> Result<()> {
                 );
             }
         } else if json {
-            println!(
-                "{}",
-                json!({"version":1,"workspace_id":id,"session_id":sid,"items":items,
-                "next_cursor":if more{Some(&next)}else{None},"cursor":next,"has_more":more,"gaps":gaps,"status":status})
-            );
+            let mut page = json!({"version":1,"workspace_id":id,"session_id":sid,"items":items,
+                "next_cursor":if more{Some(&next)}else{None},"cursor":next,"has_more":more,"gaps":gaps,"status":status});
+            if opts.stat {
+                page["write_attribution"] = attribution.json(&mode);
+            }
+            println!("{page}");
         } else {
             if first {
                 println!("Workspace {id}\nSession {sid}  {status}");
@@ -565,6 +615,25 @@ pub fn events(opts: EventArgs) -> Result<()> {
                             format!("errno {}", row["errno"])
                         }
                     );
+                }
+            }
+            if opts.stat {
+                println!(
+                    "Recorded successful FUSE writes matching filters ({})",
+                    mode.as_str().unwrap_or("mode unavailable")
+                );
+                println!("GROUP  REQUESTS  BYTES");
+                for (name, count) in [
+                    ("attributed", &attribution.attributed),
+                    ("unknown/writeback", &attribution.writeback),
+                    ("unknown/other", &attribution.other_unknown),
+                ] {
+                    println!("{name}  {}  {}", count.requests, count.bytes);
+                }
+                if let Some(percent) = attribution.percent() {
+                    println!("Attributed bytes: {percent:.2}%");
+                } else {
+                    println!("Attributed bytes: n/a");
                 }
             }
             if gaps.len() != previous_gaps {

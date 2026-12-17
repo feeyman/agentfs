@@ -393,9 +393,9 @@ impl AgentFSFile {
         }
 
         // get statements only once (in order to avoid heavy clone on every while iteration)
-        let mut select_stmt = conn
-            .prepare_cached("SELECT data FROM fs_data WHERE ino = ? AND chunk_index = ?")
-            .await?;
+        // Whole chunks never read old content. Prepare the read only for
+        // the partial chunks at either end of a write.
+        let mut select = None;
         let mut insert_stmt = conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO fs_data (ino, chunk_index, data) VALUES (?, ?, ?)",
@@ -414,6 +414,15 @@ impl AgentFSFile {
             let mut chunk_data;
             if to_write != chunk_size as usize {
                 // Get existing chunk data (if any)
+                if select.is_none() {
+                    select = Some(
+                        conn.prepare_cached(
+                            "SELECT data FROM fs_data WHERE ino = ? AND chunk_index = ?",
+                        )
+                        .await?,
+                    );
+                }
+                let select_stmt = select.as_mut().unwrap();
                 let mut rows = select_stmt.query((self.ino, chunk_index)).await?;
 
                 chunk_data = if let Some(row) = rows.next().await? {

@@ -88,7 +88,14 @@ os.rmdir('dir')
         assert events("--agent-id", writes[0]["agent_id"], "--since", "1h")["items"] == [writes[0]]
         assert not events("--until", rows[0]["time"])["items"]
         assert "private-text" not in json.dumps(rows)
-        stats = events("--stat")["items"]
+        summary = events("--stat")
+        coverage = summary["write_attribution"]
+        assert coverage["event_mode"] == "precise"
+        assert coverage["other_unknown"] == {"requests": 1, "bytes": 7}
+        assert coverage["attributed"]["requests"] == 3
+        assert coverage["attributed"]["bytes"] == sum(r["written_bytes"] for r in writes if r["name"])
+        assert events("--stat", "--path", "missing")["write_attribution"]["attributed_bytes_percent"] is None
+        stats = summary["items"]
         assert sum(r["success"] for r in stats) == len(rows)
         assert sum(r["written_bytes"] for r in stats) == sum(r["written_bytes"] for r in writes)
         first = events("--limit", "3")
@@ -253,6 +260,12 @@ def modes():
     for r in data:
         if r.get("write_flags",0) & 1:
             assert r["reason"] == "writeback" and r["agent_id"] is None
+    coverage = events("--stat", "--path", "buffered")["write_attribution"]
+    assert coverage["event_mode"] == "cached"
+    assert coverage["unknown_writeback"] == {"requests": 1, "bytes": 4}
+    assert coverage["attributed_bytes_percent"] == 0
+    assert coverage["other_unknown"]["bytes"] == 0
+    assert "unknown/writeback" in cli("events", "demo", "--stat", "--path", "buffered")
     cli("exec", "--cached-events", "demo", "sh", "-c", "echo done > managed")
     assert events("--sessions")[-1]["event_mode"] == "cached"
     assert events("--path", "managed")["items"]
