@@ -89,6 +89,33 @@ pub struct AgentFS {
     dentry_cache: Arc<DentryCache>,
 }
 
+pub(crate) struct WriteStatements {
+    insert: turso::Statement,
+    group: Option<turso::Statement>,
+    update: turso::Statement,
+}
+
+impl WriteStatements {
+    async fn prepare(conn: &Connection) -> Result<Self> {
+        let insert = conn
+            .prepare_cached(
+                "INSERT INTO fs_data (ino, chunk_index, data) VALUES (?, ?, ?)
+                 ON CONFLICT(ino, chunk_index) DO UPDATE SET data=excluded.data",
+            )
+            .await?;
+        let update = conn
+            .prepare_cached(
+                "UPDATE fs_inode SET size = max(size, ?), mtime = ?, mtime_nsec = ? WHERE ino = ?",
+            )
+            .await?;
+        Ok(Self {
+            insert,
+            update,
+            group: None,
+        })
+    }
+}
+
 /// An open file handle for AgentFS.
 ///
 /// This struct holds the inode number resolved at open time, allowing
@@ -404,13 +431,21 @@ impl AgentFSFile {
     // Inner error = statement failed and ROLLBACK succeeded. Outer error =
     // connection, BEGIN, ROLLBACK or COMMIT failed. Never replay the latter.
     async fn try_writes(writes: &[(&Self, u64, &[u8])]) -> Result<Result<()>> {
-        let conn = writes[0].0.pool.get_connection().await?;
+        let mut conn = writes[0].0.pool.get_connection().await?;
+        let mut statements = match conn.write_statements().take() {
+            Some(stmts) => stmts,
+            None => WriteStatements::prepare(&conn).await?,
+        };
         let txn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).await?;
         for &(file, offset, data) in writes {
             if data.is_empty() {
                 continue;
             }
-            if let Err(err) = file.write_in_transaction(&conn, offset, data).await {
+            if let Err(err) = file
+                .write_in_transaction(&conn, &mut statements, offset, data)
+                .await
+            {
+                drop(statements);
                 if let Err(rollback) = txn.rollback().await {
                     conn.discard();
                     return Err(rollback.into());
@@ -422,12 +457,14 @@ impl AgentFSFile {
             conn.discard();
             return Err(err.into());
         }
+        *conn.write_statements() = Some(statements);
         Ok(Ok(()))
     }
 
     async fn write_in_transaction(
         &self,
         conn: &Connection,
+        statements: &mut WriteStatements,
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
@@ -437,7 +474,7 @@ impl AgentFSFile {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         // Write the actual data (sparse gaps are handled by pread which fills
         // missing chunks with zeros, so no need to zero-fill here)
-        self.write_data_at_offset_with_conn(conn, offset, data)
+        self.write_data_at_offset_with_conn(conn, statements, offset, data)
             .await?;
 
         // Update file size and mtime
@@ -445,12 +482,10 @@ impl AgentFSFile {
         let dur = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let now_secs = dur.as_secs() as i64;
         let now_nsec = dur.subsec_nanos() as i64;
-        let mut stmt = conn
-            .prepare_cached(
-                "UPDATE fs_inode SET size = max(size, ?), mtime = ?, mtime_nsec = ? WHERE ino = ?",
-            )
+        statements
+            .update
+            .execute((end, now_secs, now_nsec, self.ino))
             .await?;
-        stmt.execute((end, now_secs, now_nsec, self.ino)).await?;
         Ok(())
     }
 
@@ -459,6 +494,7 @@ impl AgentFSFile {
     async fn write_data_at_offset_with_conn(
         &self,
         conn: &Connection,
+        statements: &mut WriteStatements,
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
@@ -473,16 +509,35 @@ impl AgentFSFile {
         // Whole chunks never read old content. Prepare the read only for
         // the partial chunks at either end of a write.
         let mut select = None;
-        let mut insert_stmt = conn
-            .prepare_cached(
-                "INSERT INTO fs_data (ino, chunk_index, data) VALUES (?, ?, ?)
-                 ON CONFLICT(ino, chunk_index) DO UPDATE SET data=excluded.data",
-            )
-            .await?;
         while written < data.len() {
             let current_offset = offset + written as u64;
             let chunk_index = (current_offset / chunk_size) as i64;
             let offset_in_chunk = (current_offset % chunk_size) as usize;
+
+            // Use one bounded statement for aligned runs. Partial edges
+            // still merge with the old chunk using the scalar path below.
+            const GROUP: usize = 8;
+            if offset_in_chunk == 0 && (data.len() - written) / self.chunk_size >= GROUP {
+                if statements.group.is_none() {
+                    let sql = format!(
+                        "INSERT INTO fs_data (ino, chunk_index, data) VALUES {}
+                         ON CONFLICT(ino, chunk_index) DO UPDATE SET data=excluded.data",
+                        ["(?, ?, ?)"; GROUP].join(",")
+                    );
+                    statements.group = Some(conn.prepare_cached(sql).await?);
+                }
+                let mut values = Vec::with_capacity(GROUP * 3);
+                for i in 0..GROUP {
+                    values.push(Value::Integer(self.ino));
+                    values.push(Value::Integer(chunk_index + i as i64));
+                    values.push(Value::Blob(
+                        data[written..written + self.chunk_size].to_vec(),
+                    ));
+                    written += self.chunk_size;
+                }
+                statements.group.as_mut().unwrap().execute(values).await?;
+                continue;
+            }
 
             // How much can we write in this chunk?
             let remaining_in_chunk = self.chunk_size - offset_in_chunk;
@@ -532,10 +587,11 @@ impl AgentFSFile {
             }
 
             // Save chunk
-            insert_stmt
+            statements
+                .insert
                 .execute((self.ino, chunk_index, Value::Blob(chunk_data)))
                 .await?;
-            insert_stmt.reset()?;
+            // execute() resets the statement before binding the next chunk.
 
             written += to_write;
         }

@@ -83,3 +83,54 @@ async fn invalid_range_preserves_order_and_never_grows_file() -> anyhow::Result<
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn complete_chunks_and_partial_edges_preserve_neighbors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fs = AgentFS::new(dir.path().join("db").to_str().unwrap()).await?;
+    let (_, a) = fs.create_file("/a", DEFAULT_FILE_MODE, 0, 0).await?;
+    let (_, b) = fs.create_file("/b", DEFAULT_FILE_MODE, 0, 0).await?;
+    let size = fs.chunk_size();
+    let mut expected = vec![0x5a; size * 23];
+    a.pwrite(0, &expected).await?;
+    for (i, (offset, len)) in [
+        (0, 8 * size),
+        (11, 18 * size + 13),
+        (size * 2, 7 * size),
+        (size * 3, 16 * size),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes: Vec<u8> = (0..len).map(|j| (j / size + i * 17) as u8).collect();
+        a.pwrite(offset as u64, &bytes).await?;
+        expected[offset..offset + len].copy_from_slice(&bytes);
+        b.pwrite(0, &bytes).await?;
+        assert_eq!(a.pread(0, u64::MAX).await?, expected);
+    }
+    a.fsync().await?;
+    assert_eq!(fs.read_file("/a").await?.unwrap(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_in_last_chunk_rolls_back_entire_write() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fs = AgentFS::new(dir.path().join("db").to_str().unwrap()).await?;
+    let (_, a) = fs.create_file("/a", DEFAULT_FILE_MODE, 0, 0).await?;
+    let (_, b) = fs.create_file("/b", DEFAULT_FILE_MODE, 0, 0).await?;
+    let size = fs.chunk_size();
+    fs.get_connection()
+        .await?
+        .execute("CREATE UNIQUE INDEX inject ON fs_data(chunk_index)", ())
+        .await?;
+    b.pwrite((size * 15) as u64, b"reserved").await?;
+    a.pwrite(0, b"original").await?;
+    assert!(a.pwrite(0, &vec![9; size * 16]).await.is_err());
+    assert_eq!(a.pread(0, u64::MAX).await?, b"original");
+    a.truncate((size * 14) as u64).await?;
+    assert_eq!(a.pread(8, u64::MAX).await?, vec![0; size * 14 - 8]);
+    a.pwrite(0, &vec![7; size * 8]).await?;
+    assert_eq!(a.pread(0, (size * 8) as u64).await?, vec![7; size * 8]);
+    Ok(())
+}

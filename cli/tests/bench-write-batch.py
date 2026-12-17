@@ -148,6 +148,7 @@ if __name__ == '__main__':
     parser.add_argument('baseline',type=Path)
     parser.add_argument('candidate',type=Path)
     parser.add_argument('--rounds',type=int,default=9)
+    parser.add_argument('--batch-baseline', action='store_true', help='enable batching on both versions')
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument('--idle',action='store_true',help='single writer plus an idle open file')
     workload.add_argument('--members',action='store_true',help='three distinct join clients')
@@ -159,7 +160,7 @@ if __name__ == '__main__':
         samples = [[],[]]
         for r in range(args.rounds):
             for mode in [r%2,1-r%2]:
-                row = bench([args.baseline,args.candidate][mode].resolve(),n,mode,args.members,args.idle)
+                row = bench([args.baseline,args.candidate][mode].resolve(),n,mode or args.batch_baseline,args.members,args.idle)
                 samples[mode].append(row)
                 print(n, r, mode, *row,flush=True)
         for mode, rows in enumerate(samples):

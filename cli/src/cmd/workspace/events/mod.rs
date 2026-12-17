@@ -22,6 +22,8 @@ pub(crate) struct Recorder {
     pub(crate) mode: EventMode,
     pub(crate) warning: Option<String>,
     members: Arc<Mutex<HashMap<u32, Arc<RegisteredMember>>>>,
+    // Bounded hints only. A cached number is never evidence of membership.
+    workers: Arc<Mutex<HashMap<u32, u32>>>,
 }
 
 struct RegisteredMember {
@@ -171,11 +173,39 @@ impl Recorder {
         if let Some(member) = self.registered(tid) {
             return self.identify_member(tid, tid, 0, member);
         }
+        // tgkill with signal zero verifies that the *current* TID belongs
+        // to this thread group without delivering a signal. Check the
+        // registered leader's lifetime separately, including after PID reuse.
+        let hint = self.workers.lock().get(&tid).copied();
+        if let Some(pid) = hint {
+            if let Some(member) = self.registered(pid) {
+                // SAFETY: positive kernel ids and signal 0, no pointers.
+                if unsafe {
+                    libc::syscall(
+                        libc::SYS_tgkill,
+                        pid as libc::pid_t,
+                        tid as libc::pid_t,
+                        0 as libc::c_int,
+                    )
+                } == 0
+                {
+                    return self.identify_member(tid, pid, 0, member);
+                }
+            }
+            self.workers.lock().remove(&tid);
+        }
         let Some(mut pid) = tgid(tid) else {
             return unknown("unavailable");
         };
         for depth in 0..64 {
             if let Some(member) = self.registered(pid) {
+                if depth == 0 && tid != pid {
+                    let mut workers = self.workers.lock();
+                    if workers.len() >= 256 {
+                        workers.clear();
+                    }
+                    workers.insert(tid, pid);
+                }
                 return self.identify_member(tid, pid, depth, member);
             }
             let Ok((parent, _)) = process(pid) else {
@@ -390,7 +420,7 @@ impl Capture {
     }
 
     fn path(&self, mut ino: u64) -> std::result::Result<String, &'static str> {
-        let mut parts = Vec::new();
+        let mut parts = smallvec::SmallVec::<[&str; 8]>::new();
         while ino != 1 {
             let obj = self.objects.get(&ino).ok_or("unresolved")?;
             match obj.names.as_slice() {
@@ -646,5 +676,32 @@ mod tests {
         );
         assert_eq!(recorder.identify(pid, false).json()["agent_id"], "old");
         assert_eq!(recorder.identify(pid, true).json()["reason"], "writeback");
+
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        assert_ne!(tid, pid);
+        assert_eq!(
+            recorder.identify(tid, false).json()["attribution"],
+            "direct"
+        );
+        assert_eq!(recorder.workers.lock().get(&tid), Some(&pid));
+        assert_eq!(recorder.identify(tid, false).json()["agent_id"], "old");
+        assert_eq!(recorder.identify(tid, true).json()["reason"], "writeback");
+
+        // Simulate a stale entry whose TID now belongs to a child process.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let other = child.id();
+        recorder.workers.lock().insert(other, pid);
+        let actor = recorder.identify(other, false).json();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(actor["attribution"], "descendant");
+        assert!(!recorder.workers.lock().contains_key(&other));
+
+        recorder.members.lock().clear();
+        assert!(recorder.identify(tid, false).json()["agent_id"].is_null());
+        assert!(!recorder.workers.lock().contains_key(&tid));
     }
 }

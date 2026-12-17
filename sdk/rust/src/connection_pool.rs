@@ -35,7 +35,7 @@ pub struct ConnectionPool {
 struct ConnectionPoolInner {
     db: DatabaseType,
     /// Available connections ready to be reused
-    pool: Mutex<Vec<Connection>>,
+    pool: Mutex<Vec<IdleConnection>>,
     /// Semaphore to limit concurrent connections
     semaphore: Arc<Semaphore>,
     /// Timeout for acquiring a connection
@@ -98,9 +98,12 @@ impl ConnectionPool {
 
         let conn = match conn {
             Some(c) => c,
-            None => match &self.inner.db {
-                DatabaseType::Local(db) => db.connect()?,
-                DatabaseType::Sync(db) => db.connect().await?,
+            None => IdleConnection {
+                conn: match &self.inner.db {
+                    DatabaseType::Local(db) => db.connect()?,
+                    DatabaseType::Sync(db) => db.connect().await?,
+                },
+                writes: None,
             },
         };
 
@@ -129,18 +132,31 @@ impl ConnectionPool {
     }
 }
 
+// Prepared statements must travel with their exact connection, including
+// when that connection is discarded after a transaction error.
+struct IdleConnection {
+    conn: Connection,
+    writes: Option<crate::filesystem::agentfs::WriteStatements>,
+}
+
 /// A connection borrowed from the pool.
 ///
 /// When dropped, the connection is returned to the pool for reuse and the
 /// semaphore permit is released, allowing another caller to acquire a connection.
 pub struct PooledConnection {
-    conn: Option<Connection>,
+    conn: Option<IdleConnection>,
     pool: Arc<ConnectionPoolInner>,
     /// Held permit - released when this is dropped
     _permit: OwnedSemaphorePermit,
 }
 
 impl PooledConnection {
+    pub(crate) fn write_statements(
+        &mut self,
+    ) -> &mut Option<crate::filesystem::agentfs::WriteStatements> {
+        &mut self.conn.as_mut().unwrap().writes
+    }
+
     /// Never hand a connection with an uncertain transaction state to a new caller.
     pub(crate) fn discard(mut self) {
         self.conn.take();
@@ -148,7 +164,7 @@ impl PooledConnection {
 
     /// Get a reference to the underlying connection.
     pub fn connection(&self) -> &Connection {
-        self.conn.as_ref().expect("connection already taken")
+        &self.conn.as_ref().expect("connection already taken").conn
     }
 }
 
