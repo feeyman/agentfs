@@ -134,3 +134,26 @@ async fn conflict_in_last_chunk_rolls_back_entire_write() -> anyhow::Result<()> 
     assert_eq!(a.pread(0, (size * 8) as u64).await?, vec![7; size * 8]);
     Ok(())
 }
+
+#[tokio::test]
+async fn prepared_write_after_dropped_transaction_and_fsync() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fs = AgentFS::new(dir.path().join("db").to_str().unwrap()).await?;
+    let (_, a) = fs.create_file("/a", DEFAULT_FILE_MODE, 0, 0).await?;
+    a.pwrite(0, b"first").await?;
+    {
+        let conn = fs.get_connection().await?;
+        let txn = turso::transaction::Transaction::new_unchecked(
+            &conn,
+            turso::transaction::TransactionBehavior::Immediate,
+        )
+        .await?;
+        txn.execute("DELETE FROM fs_data", ()).await?;
+        // Turso defers rollback until the next connection operation.
+    }
+    a.pwrite(5, b"second").await?;
+    a.fsync().await?;
+    a.pwrite(11, b"third").await?;
+    assert_eq!(a.pread(0, 100).await?, b"firstsecondthird");
+    Ok(())
+}

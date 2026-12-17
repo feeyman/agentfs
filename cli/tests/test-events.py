@@ -45,6 +45,48 @@ def stop(p):
     assert p.wait(8) == 0
 
 
+def watch_table():
+    p = mount()
+    output = Path("watch.txt")
+    def wait_for(fragment):
+        for _ in range(250):
+            text = output.read_text()
+            if fragment in text:
+                return text
+            assert observer.poll() is None, text
+            time.sleep(.02)
+        raise AssertionError((fragment, text))
+
+    with output.open("w") as stream:
+        try:
+            observer = sp.Popen([exe, "events", "--watch", "demo"], stdout=stream)
+            initial = wait_for("Session ")
+            assert initial.startswith("Workspace ")
+            join("codex", "open('watch-short','wb').write(b'first')")
+            wait_for("WRITE")
+            long_path = "x"*180
+            join("qwen", f"import os; os.rename('watch-short', {long_path!r})")
+            wait_for("RENAME")
+            join("codex", "open('watch-last','wb').write(b'last')")
+            wait_for("watch-last")
+        finally:
+            stop(p)
+        assert observer.wait(timeout=8) == 0
+    lines = output.read_text().splitlines()
+    assert lines[-1].startswith("Session ended."), lines
+    table = [line for line in lines if " | " in line]
+    assert [c.strip() for c in table[0].split(" | ")] == [
+        "TIME", "SEQ", "AGENT", "OP", "PATH", "BYTES", "RESULT"]
+    assert sum(line.startswith("TIME") for line in lines) == 1
+    def positions(line):
+        return [i for i, c in enumerate(line) if c == "|"]
+    assert all(positions(line) == positions(table[0]) for line in table), table
+    rows = [[c.strip() for c in line.split(" | ")] for line in table[1:]]
+    assert [int(row[1]) for row in rows if row[1]] == [e["seq"] for e in events()["items"]]
+    assert "watch-short -> " + long_path in "".join(row[4] for row in rows)
+    print("PASS watch table, one header, multiple polls, wrapped rename and stable columns")
+
+
 def history():
     p = mount()
     try:
@@ -351,6 +393,7 @@ with tempfile.TemporaryDirectory() as work:
     record = Path(f"/tmp/agentfs-workspaces-{os.geteuid()}/{db.st_dev}-{db.st_ino}.json")
     try:
         history()
+        watch_table()
         edges()
         modes()
         lifecycle()

@@ -148,6 +148,7 @@ impl Journal {
             work,
             dir: dir.clone(),
             bytes: 0,
+            buffer: Vec::with_capacity(768),
             id,
             session: session.into(),
         };
@@ -157,12 +158,15 @@ impl Journal {
             .spawn(move || {
                 let mut last = 0;
                 for (seq, time, record) in rx {
-                    let mut row = match record {
-                        Record::Other(row) => row,
-                        Record::Write(event, errno) => event.json(errno),
+                    let time = time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                    let result = match record {
+                        Record::Other(mut row) => {
+                            row["time"] = Value::String(time);
+                            sink.append(seq, row)
+                        }
+                        Record::Write(event, errno) => sink.append_write(seq, &time, event, errno),
                     };
-                    row["time"] = json!(time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
-                    if let Err(e) = sink.append(seq, row) {
+                    if let Err(e) = result {
                         error.store(true, Ordering::Release);
                         eprintln!("Event writer failed: {e:#}");
                         return;
@@ -231,6 +235,7 @@ struct Sink {
     work: PathBuf,
     dir: PathBuf,
     bytes: u64,
+    buffer: Vec<u8>,
     id: String,
     session: String,
 }
@@ -240,17 +245,74 @@ impl Sink {
         row["seq"] = json!(seq);
         row["session_id"] = json!(self.session);
         row["workspace_id"] = json!(self.id);
-        let mut data = serde_json::to_vec(&row)?;
-        data.push(b'\n');
-        if self.bytes + data.len() as u64 > SEGMENT {
+        self.buffer.clear();
+        serde_json::to_writer(&mut self.buffer, &row)?;
+        self.flush_line(seq)
+    }
+
+    // Serialize a WRITE directly into a reusable buffer without constructing
+    // a JSON tree or copying path, member and workspace strings per request.
+    fn append_write(&mut self, seq: u64, time: &str, event: WriteEvent, errno: i32) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct WriteRow<'a> {
+            version: u8,
+            seq: u64,
+            time: &'a str,
+            session_id: &'a str,
+            workspace_id: &'a str,
+            #[serde(flatten)]
+            actor: Actor,
+            kind: &'static str,
+            op: &'static str,
+            path_status: &'static str,
+            path: Option<String>,
+            fh: u64,
+            inode: u64,
+            object_id: &'a str,
+            offset: i64,
+            write_flags: u32,
+            requested_bytes: usize,
+            written_bytes: usize,
+            result: &'static str,
+            errno: i32,
+        }
+        let row = WriteRow {
+            version: 1,
+            seq,
+            time,
+            session_id: &self.session,
+            workspace_id: &self.id,
+            actor: event.actor,
+            kind: "file",
+            op: "WRITE",
+            path_status: event.path.as_ref().err().copied().unwrap_or("known"),
+            path: event.path.ok(),
+            fh: event.fh,
+            inode: event.inode,
+            object_id: &event.object_id,
+            offset: event.offset,
+            write_flags: event.flags,
+            requested_bytes: event.len,
+            written_bytes: if errno == 0 { event.len } else { 0 },
+            result: if errno == 0 { "ok" } else { "error" },
+            errno,
+        };
+        self.buffer.clear();
+        serde_json::to_writer(&mut self.buffer, &row)?;
+        self.flush_line(seq)
+    }
+
+    fn flush_line(&mut self, seq: u64) -> Result<()> {
+        self.buffer.push(b'\n');
+        if self.bytes + self.buffer.len() as u64 > SEGMENT {
             self.file.sync_data()?;
             let next = self.dir.join(format!("{seq:020}.jsonl"));
             self.file = create(&next)?;
             prune(&self.work, &next)?;
             self.bytes = 0;
         }
-        self.file.write_all(&data)?;
-        self.bytes += data.len() as u64;
+        self.file.write_all(&self.buffer)?;
+        self.bytes += self.buffer.len() as u64;
         Ok(())
     }
 }
@@ -311,6 +373,7 @@ mod tests {
         let mut sink = Sink {
             file: create(&first).unwrap(),
             bytes: 0,
+            buffer: Vec::with_capacity(768),
             dir: dir.clone(),
             work: tmp.path().to_owned(),
             id: "db".into(),
@@ -345,6 +408,7 @@ mod tests {
                 .open("/dev/full")
                 .unwrap(),
             bytes: 0,
+            buffer: Vec::with_capacity(768),
             dir: tmp.path().into(),
             work: tmp.path().into(),
             id: "db".into(),

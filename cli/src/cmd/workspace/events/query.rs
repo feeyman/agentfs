@@ -53,6 +53,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Seek, Write},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 fn time(value: &str) -> Result<DateTime<Utc>> {
@@ -455,6 +456,12 @@ pub fn events(opts: EventArgs) -> Result<()> {
     }
     let mut reader = Reader::default();
     let mut first = true;
+    let watch_widths = (opts.watch && !json).then(|| {
+        let columns = terminal_size::terminal_size_of(io::stdout())
+            .map(|(width, _)| usize::from(width.0))
+            .unwrap_or(150);
+        watch_layout(columns)
+    });
     let mut gaps = Vec::new();
     let mut live_info = current.map(|a| a.1.clone());
     loop {
@@ -624,12 +631,15 @@ pub fn events(opts: EventArgs) -> Result<()> {
                     &table_rows,
                     &[1, 2, 3, 4],
                 );
-            } else if first || !table_rows.is_empty() {
-                render_table(
-                    &["TIME", "SEQ", "AGENT", "OP", "PATH", "BYTES", "RESULT"],
-                    &table_rows,
-                    &[1, 5],
-                );
+            } else if let Some(widths) = watch_widths.as_ref() {
+                if first {
+                    println!("{}", table_line(&EVENT_HEADERS, widths, &[1, 5]));
+                }
+                for row in &table_rows {
+                    watch_lines(row, widths, |line| println!("{line}"));
+                }
+            } else {
+                render_table(&EVENT_HEADERS, &table_rows, &[1, 5]);
             }
             if opts.stat {
                 println!(
@@ -705,32 +715,110 @@ fn render_table(headers: &[&str], rows: &[Vec<String>], right: &[usize]) {
             widths[index] = widths[index].max(UnicodeWidthStr::width(value.as_str()));
         }
     }
-    let render = |row: &[&str]| {
-        row.iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                let width = widths[index];
-                let cell_width = UnicodeWidthStr::width(*cell);
-                let padding = width.saturating_sub(cell_width);
-                if right.contains(&index) {
-                    format!("{}{}", " ".repeat(padding), cell)
-                } else {
-                    format!("{}{}", cell, " ".repeat(padding))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" | ")
-    };
-    println!("{}", render(headers));
+    println!("{}", table_line(headers, &widths, right));
     for row in rows {
         let cells = row.iter().map(String::as_str).collect::<Vec<_>>();
-        println!("{}", render(&cells));
+        println!("{}", table_line(&cells, &widths, right));
+    }
+}
+
+const EVENT_HEADERS: [&str; 7] = ["TIME", "SEQ", "AGENT", "OP", "PATH", "BYTES", "RESULT"];
+
+fn table_line(row: &[&str], widths: &[usize], right: &[usize]) -> String {
+    let mut line = String::new();
+    for (i, cell) in row.iter().enumerate() {
+        if i > 0 {
+            line.push_str(" | ");
+        }
+        let padding = widths[i].saturating_sub(cell.width());
+        if right.contains(&i) {
+            line.extend(std::iter::repeat_n(' ', padding));
+        }
+        line.push_str(cell);
+        if !right.contains(&i) && i + 1 < row.len() {
+            line.extend(std::iter::repeat_n(' ', padding));
+        }
+    }
+    line
+}
+
+// Freeze column boundaries even if the first poll returns no events.
+fn watch_layout(columns: usize) -> [usize; 7] {
+    let mut widths = match columns {
+        0..=83 => [15, 4, 7, 8, 0, 6, 10],
+        84..=89 => [20, 5, 7, 8, 0, 7, 10],
+        90..=109 => [30, 5, 7, 8, 0, 7, 10],
+        _ => [30, 7, 12, 9, 0, 8, 10],
+    };
+    let fixed = widths.iter().sum::<usize>() + 3 * (widths.len() - 1);
+    widths[4] = columns.saturating_sub(fixed).clamp(4, 120);
+    widths
+}
+
+fn watch_lines(row: &[String], widths: &[usize; 7], mut emit: impl FnMut(String)) {
+    let mut rest: [&str; 7] = std::array::from_fn(|i| row[i].as_str());
+    loop {
+        let cells: [&str; 7] = std::array::from_fn(|i| {
+            let text = rest[i];
+            let mut width = 0;
+            let mut end = text.len();
+            for (pos, cluster) in text.grapheme_indices(true) {
+                let next_width = width + cluster.width();
+                if pos > 0 && next_width > widths[i] {
+                    end = pos;
+                    break;
+                }
+                width = next_width;
+            }
+            rest[i] = &text[end..];
+            &text[..end]
+        });
+        emit(table_line(&cells, widths, &[1, 5]));
+        if rest.iter().all(|s| s.is_empty()) {
+            break;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn watch_preserves_cells_and_display_columns_across_wraps() {
+        let row = [
+            "2026-12-17T07:58:56.791491138Z",
+            "12345678",
+            "终端代理-codex",
+            "RENAME",
+            "项目/👩‍💻/long-file-name→存档/备份脚本",
+            "12345678",
+            "errno 123",
+        ]
+        .map(str::to_owned);
+        for columns in [80, 100, 120, 180] {
+            let widths = watch_layout(columns);
+            let separators = |line: &str| {
+                line.match_indices('|')
+                    .map(|(i, _)| line[..i].width())
+                    .collect::<Vec<_>>()
+            };
+            let expected = separators(&table_line(&EVENT_HEADERS, &widths, &[1, 5]));
+            let mut original: [String; 7] = Default::default();
+            watch_lines(&row, &widths, |line| {
+                assert!(line.width() <= columns);
+                assert_eq!(separators(&line), expected);
+                for (i, part) in line.split(" | ").enumerate() {
+                    original[i].push_str(if [1, 5].contains(&i) {
+                        part.trim_start()
+                    } else {
+                        part.trim_end()
+                    });
+                }
+            });
+            assert_eq!(original, row);
+        }
+    }
+
     #[test]
     fn incomplete_line_can_be_resumed_without_duplicates() {
         let tmp = tempfile::tempdir().unwrap();

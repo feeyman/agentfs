@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs"
-version = "0.6.4-pr349-cf78732-fix8.6"
+version = "0.6.4-pr349-cf78732-fix8.7"
 dependencies = [
  "aegis",
  "agentfs-sandbox",
@@ -112,6 +112,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso",
+ "unicode-segmentation",
  "unicode-width 0.2.2",
  "uuid",
  "zerocopy",

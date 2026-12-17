@@ -257,9 +257,24 @@ enum Actor {
 
 impl Actor {
     fn json(self) -> Value {
+        json!(self)
+    }
+}
+
+impl serde::Serialize for Actor {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut fields = serializer.serialize_map(None)?;
         match self {
             Self::Unknown(tid, reason) => {
-                json!({"pid":tid,"agent_id":null,"name":null,"attribution":"unknown","reason":reason})
+                fields.serialize_entry("pid", tid)?;
+                fields.serialize_entry("agent_id", &())?;
+                fields.serialize_entry("name", &())?;
+                fields.serialize_entry("attribution", "unknown")?;
+                fields.serialize_entry("reason", reason)?;
             }
             Self::Member {
                 tid,
@@ -267,12 +282,21 @@ impl Actor {
                 ticks,
                 depth,
                 member,
-            } => json!({
-                "pid":tid,"member_pid":pid,"start_ticks":ticks,"depth":depth,
-                "agent_id":member.member.agent_id,"name":member.member.name,"reason":null,
-                "attribution":if depth == 0 { "direct" } else { "descendant" }
-            }),
+            } => {
+                fields.serialize_entry("pid", tid)?;
+                fields.serialize_entry("member_pid", pid)?;
+                fields.serialize_entry("start_ticks", ticks)?;
+                fields.serialize_entry("depth", depth)?;
+                fields.serialize_entry("agent_id", &member.member.agent_id)?;
+                fields.serialize_entry("name", &member.member.name)?;
+                fields.serialize_entry("reason", &())?;
+                fields.serialize_entry(
+                    "attribution",
+                    if *depth == 0 { "direct" } else { "descendant" },
+                )?;
+            }
         }
+        fields.end()
     }
 }
 
@@ -285,26 +309,6 @@ pub(crate) struct WriteEvent {
     flags: u32,
     path: std::result::Result<String, &'static str>,
     object_id: Arc<str>,
-}
-
-impl WriteEvent {
-    fn json(self, errno: i32) -> Value {
-        let mut row = self.actor.json();
-        row["kind"] = json!("file");
-        row["op"] = json!("WRITE");
-        row["path_status"] = json!(self.path.as_ref().err().copied().unwrap_or("known"));
-        row["path"] = json!(self.path.ok());
-        row["fh"] = json!(self.fh);
-        row["inode"] = json!(self.inode);
-        row["object_id"] = json!(&*self.object_id);
-        row["offset"] = json!(self.offset);
-        row["write_flags"] = json!(self.flags);
-        row["requested_bytes"] = json!(self.len);
-        row["written_bytes"] = json!(if errno == 0 { self.len } else { 0 });
-        row["result"] = json!(if errno == 0 { "ok" } else { "error" });
-        row["errno"] = json!(errno);
-        row
-    }
 }
 
 fn process(pid: u32) -> Result<(u32, u64)> {

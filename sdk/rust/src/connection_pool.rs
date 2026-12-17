@@ -81,14 +81,17 @@ impl ConnectionPool {
     /// Returns `Error::ConnectionPoolTimeout` if no connection becomes
     /// available within the timeout period.
     pub async fn get_connection(&self) -> Result<PooledConnection> {
-        // Try to acquire a permit with timeout
-        let permit = tokio::time::timeout(
-            self.inner.timeout,
-            Arc::clone(&self.inner.semaphore).acquire_owned(),
-        )
-        .await
-        .map_err(|_| Error::ConnectionPoolTimeout)?
-        .map_err(|_| Error::Internal("semaphore closed".to_string()))?;
+        // Avoid a timer and wait queue on the uncontended FUSE path.
+        let permit = match self.inner.semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => tokio::time::timeout(
+                self.inner.timeout,
+                Arc::clone(&self.inner.semaphore).acquire_owned(),
+            )
+            .await
+            .map_err(|_| Error::ConnectionPoolTimeout)?
+            .map_err(|_| Error::Internal("semaphore closed".to_string()))?,
+        };
 
         // We have a permit - try to get an existing connection or create new one
         let conn = {
@@ -104,14 +107,26 @@ impl ConnectionPool {
                     DatabaseType::Sync(db) => db.connect().await?,
                 },
                 writes: None,
+                interrupted: false,
             },
         };
 
-        Ok(PooledConnection {
+        let mut lease = PooledConnection {
             conn: Some(conn),
             pool: self.inner.clone(),
             _permit: permit,
-        })
+        };
+        // A dropped Turso connection can retain the writer lock. Resolve
+        // interrupted transactions on their original connection before use.
+        // Keep the flag set across await so cleanup itself is cancellable.
+        if lease.conn.as_ref().unwrap().interrupted {
+            lease.execute_batch("").await?;
+            if !lease.is_autocommit()? {
+                lease.execute("ROLLBACK", ()).await?;
+            }
+            lease.set_reusable(true);
+        }
+        Ok(lease)
     }
 
     /// Get the underlying database reference (for creating additional connections).
@@ -136,6 +151,7 @@ impl ConnectionPool {
 // when that connection is discarded after a transaction error.
 struct IdleConnection {
     conn: Connection,
+    interrupted: bool,
     writes: Option<crate::filesystem::agentfs::WriteStatements>,
 }
 
@@ -157,9 +173,9 @@ impl PooledConnection {
         &mut self.conn.as_mut().unwrap().writes
     }
 
-    /// Never hand a connection with an uncertain transaction state to a new caller.
-    pub(crate) fn discard(mut self) {
-        self.conn.take();
+    // An interrupted lease must be cleaned before it is handed out again.
+    pub(crate) fn set_reusable(&mut self, reusable: bool) {
+        self.conn.as_mut().unwrap().interrupted = !reusable;
     }
 
     /// Get a reference to the underlying connection.
@@ -194,6 +210,39 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use turso::Builder;
+
+    #[tokio::test]
+    async fn cancelled_write_does_not_recycle_an_open_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let db = Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let pool = ConnectionPool::new(db);
+        let mut conn = pool.get_connection().await.unwrap();
+        conn.execute("CREATE TABLE probe (n INTEGER)", ())
+            .await
+            .unwrap();
+        conn.set_reusable(false);
+        conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        conn.execute("INSERT INTO probe VALUES (1)", ())
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(pool.inner.pool.lock().await[0].interrupted);
+        let conn = pool.get_connection().await.unwrap();
+        assert!(conn.is_autocommit().unwrap());
+        conn.execute("INSERT INTO probe VALUES (2)", ())
+            .await
+            .unwrap();
+        let mut rows = conn.query("SELECT n FROM probe", ()).await.unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            2
+        );
+        assert!(rows.next().await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn test_connection_pool_basic() {

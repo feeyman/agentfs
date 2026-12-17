@@ -132,6 +132,7 @@ struct PendingWrite {
 struct AgentFSFuse {
     batch: bool,
     pending: Vec<PendingWrite>,
+    buffers: [Vec<u8>; MAX_BATCH],
     writers: Writers,
     counts: Option<[u64; MAX_BATCH + 1]>,
     events: crate::cmd::workspace::events::Capture,
@@ -158,9 +159,9 @@ impl Filesystem for AgentFSFuse {
         let result = if let [w] = &self.pending[..] {
             self.runtime
                 .block_on(w.file.pwrite(w.offset, &w.data))
-                .map(|_| vec![Ok(())])
+                .map(|_| None)
         } else {
-            let writes: Vec<_> = self
+            let writes: smallvec::SmallVec<[_; MAX_BATCH]> = self
                 .pending
                 .iter()
                 .map(|w| {
@@ -177,15 +178,18 @@ impl Filesystem for AgentFSFuse {
                 .block_on(agentfs_sdk::filesystem::agentfs::AgentFSFile::write_batch(
                     &writes,
                 ))
+                .map(Some)
         };
         for (i, w) in self.pending.drain(..).enumerate() {
             let errno = match &result {
-                Ok(outcomes) => outcomes[i].as_ref().err().map(error_to_errno).unwrap_or(0),
+                Ok(None) => 0,
+                Ok(Some(outcomes)) => outcomes[i].as_ref().err().map(error_to_errno).unwrap_or(0),
                 Err(err) => error_to_errno(err),
             };
             self.events.finish_write(w.event, errno);
+            self.buffers[i] = w.data;
             if errno == 0 {
-                w.reply.written(w.data.len() as u32);
+                w.reply.written(self.buffers[i].len() as u32);
             } else {
                 w.reply.error(errno);
             }
@@ -1116,10 +1120,15 @@ impl Filesystem for AgentFSFuse {
             && self.writers.observe(req.pid())
             && file.as_agentfs_file().is_some()
         {
+            // The kernel reuses the receive buffer on the next request.
+            // Recycle at most MAX_BATCH bounded payload buffers per mount.
+            let mut owned = std::mem::take(&mut self.buffers[self.pending.len()]);
+            owned.clear();
+            owned.extend_from_slice(data);
             self.pending.push(PendingWrite {
                 file,
                 offset: offset as u64,
-                data: data.to_vec(),
+                data: owned,
                 event,
                 reply,
             });
@@ -1304,7 +1313,8 @@ impl AgentFSFuse {
             next_fh: AtomicU64::new(1),
             events: Default::default(),
             batch: false,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(MAX_BATCH),
+            buffers: Default::default(),
             writers: Writers::default(),
             counts: None,
         }

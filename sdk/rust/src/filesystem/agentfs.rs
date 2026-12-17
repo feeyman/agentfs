@@ -90,6 +90,7 @@ pub struct AgentFS {
 }
 
 pub(crate) struct WriteStatements {
+    local_tx: Option<(turso::Statement, turso::Statement)>,
     insert: turso::Statement,
     group: Option<turso::Statement>,
     update: turso::Statement,
@@ -109,6 +110,7 @@ impl WriteStatements {
             )
             .await?;
         Ok(Self {
+            local_tx: None,
             insert,
             update,
             group: None,
@@ -436,28 +438,60 @@ impl AgentFSFile {
             Some(stmts) => stmts,
             None => WriteStatements::prepare(&conn).await?,
         };
-        let txn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).await?;
+        // Reuse BEGIN and COMMIT only for a local, unbatched write.
+        // Batches retain the confirmed-rollback isolation path.
+        let local =
+            writes.len() == 1 && writes[0].0.pool.database().is_some() && conn.is_autocommit()?;
+        if local && statements.local_tx.is_none() {
+            statements.local_tx = Some((
+                conn.prepare("BEGIN IMMEDIATE").await?,
+                conn.prepare("COMMIT").await?,
+            ));
+        }
+        // A cancelled future must never return an active transaction to
+        // the pool. Re-arm pooling only after a confirmed commit/rollback.
+        conn.set_reusable(false);
+        let result = Self::execute_writes(&conn, &mut statements, writes, local).await?;
+        conn.set_reusable(true);
+        if result.is_ok() {
+            *conn.write_statements() = Some(statements);
+        }
+        Ok(result)
+    }
+
+    async fn execute_writes(
+        conn: &Connection,
+        statements: &mut WriteStatements,
+        writes: &[(&Self, u64, &[u8])],
+        local: bool,
+    ) -> Result<Result<()>> {
+        let txn = if local {
+            statements.local_tx.as_mut().unwrap().0.execute(()).await?;
+            None
+        } else {
+            Some(Transaction::new_unchecked(conn, TransactionBehavior::Immediate).await?)
+        };
         for &(file, offset, data) in writes {
             if data.is_empty() {
                 continue;
             }
             if let Err(err) = file
-                .write_in_transaction(&conn, &mut statements, offset, data)
+                .write_in_transaction(conn, statements, offset, data)
                 .await
             {
-                drop(statements);
-                if let Err(rollback) = txn.rollback().await {
-                    conn.discard();
-                    return Err(rollback.into());
+                if let Some(txn) = txn {
+                    txn.rollback().await?;
+                } else {
+                    conn.execute("ROLLBACK", ()).await?;
                 }
                 return Ok(Err(err));
             }
         }
-        if let Err(err) = txn.commit().await {
-            conn.discard();
-            return Err(err.into());
+        if let Some(txn) = txn {
+            txn.commit().await?;
+        } else {
+            statements.local_tx.as_mut().unwrap().1.execute(()).await?;
         }
-        *conn.write_statements() = Some(statements);
         Ok(Ok(()))
     }
 
