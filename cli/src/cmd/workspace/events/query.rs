@@ -197,6 +197,20 @@ fn read(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
+// The control socket closes before the last recorder publishes end.json.
+// Only accept a marker from the watched session, never infer a clean exit
+// from a lost connection or follow a replacement mount.
+fn wait_for_end(dir: &Path) -> bool {
+    let marker = dir.join("end.json");
+    for _ in 0..25 {
+        if marker.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    marker.exists()
+}
+
 fn live(identity: Identity) -> Result<Option<(String, Value)>> {
     let record = identity.record()?;
     if !record.try_exists()? {
@@ -686,7 +700,7 @@ pub fn events(opts: EventArgs) -> Result<()> {
                 client::resolve(opts.db.as_deref().context("Watching requires a DB")?)?.1;
             live_info = match live(identity) {
                 Ok(info) => info.filter(|a| a.0 == sid).map(|a| a.1),
-                Err(_) if dir.join("end.json").exists() => None,
+                Err(_) if wait_for_end(&dir) => None,
                 Err(e) => {
                     return Err(e)
                         .with_context(|| format!("Watch disconnected. Last cursor {next}"))
@@ -817,6 +831,21 @@ mod tests {
             });
             assert_eq!(original, row);
         }
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_watched_session_only() {
+        let session = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("end.json"), b"{}").unwrap();
+        assert!(!wait_for_end(session.path()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                fs::write(session.path().join("end.json"), b"{}").unwrap();
+            });
+            assert!(wait_for_end(session.path()));
+        });
     }
 
     #[test]

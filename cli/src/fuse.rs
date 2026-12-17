@@ -153,6 +153,80 @@ struct PendingWrite {
     reply: ReplyWrite,
 }
 
+// Start writeback of dirty WAL pages ahead of Turso's periodic header
+// sync. This hint never replaces a transaction, sync or FUSE reply.
+const WAL_HINT_INTERVAL: usize = 24;
+const WAL_HINT_BYTES: i64 = 8 * 1024 * 1024;
+
+pub(crate) struct WalHint {
+    file: std::fs::File,
+    count: usize,
+    disabled: bool,
+    submitted: u64,
+}
+
+impl WalHint {
+    pub(crate) fn open(path: &str) -> Option<Self> {
+        if std::env::var("AGENTFS_WAL_WRITEBACK").as_deref() == Ok("0") {
+            return None;
+        }
+        Self::from_wal(&format!("{path}-wal"))
+    }
+
+    fn from_wal(path: &str) -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !std::fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        Some(Self {
+            file,
+            count: 0,
+            disabled: false,
+            submitted: 0,
+        })
+    }
+
+    fn committed(&mut self) {
+        use std::os::fd::AsRawFd;
+        if self.disabled {
+            return;
+        }
+        self.count += 1;
+        if self.count < WAL_HINT_INTERVAL {
+            return;
+        }
+        self.count = 0;
+        // The common 1000-frame WAL fits here. Bound work if a reader
+        // prevents recycling. No WAIT flags and no changes to sync policy.
+        // SAFETY: the borrowed file lives across this pointer-free call.
+        let rc = unsafe {
+            libc::sync_file_range(
+                self.file.as_raw_fd(),
+                0,
+                WAL_HINT_BYTES,
+                libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+        if rc == 0 {
+            self.submitted += 1;
+        } else {
+            self.disabled = true;
+            tracing::debug!(
+                "WAL writeback hint disabled: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 struct AgentFSFuse {
     batch: bool,
     pending: Vec<PendingWrite>,
@@ -167,6 +241,9 @@ struct AgentFSFuse {
     open_files: Arc<Mutex<HashMap<u64, OpenFile>>>,
     /// Next file handle to allocate
     next_fh: AtomicU64,
+    // Close after all database handles. Closing a second descriptor for
+    // the WAL earlier can release Turso's process-scoped POSIX lock.
+    wal: Option<WalHint>,
 }
 
 impl Filesystem for AgentFSFuse {
@@ -223,6 +300,11 @@ impl Filesystem for AgentFSFuse {
             self.buffers[i] = w.data;
             if errno == 0 {
                 w.reply.written(self.buffers[i].len() as u32);
+                if !self.buffers[i].is_empty() {
+                    if let Some(wal) = &mut self.wal {
+                        wal.committed();
+                    }
+                }
             } else {
                 w.reply.error(errno);
             }
@@ -232,6 +314,9 @@ impl Filesystem for AgentFSFuse {
     fn destroy(&mut self) {
         if let Some(counts) = self.counts {
             eprintln!("batch counts {counts:?}");
+            if let Some(wal) = &self.wal {
+                eprintln!("wal hints {} disabled {}", wal.submitted, wal.disabled);
+            }
         }
     }
 
@@ -1179,13 +1264,19 @@ impl Filesystem for AgentFSFuse {
         }
         let data_len = data.len();
         let result = self.runtime.block_on(file.pwrite(offset as u64, data));
-
         self.events.finish_write(
             event,
             result.as_ref().err().map(error_to_errno).unwrap_or(0),
         );
         match result {
-            Ok(()) => reply.written(data_len as u32),
+            Ok(()) => {
+                reply.written(data_len as u32);
+                if let Some(wal) = &mut self.wal {
+                    if data_len > 0 && file.as_agentfs_file().is_some() {
+                        wal.committed();
+                    }
+                }
+            }
             Err(e) => reply.error(error_to_errno(&e)),
         }
     }
@@ -1349,6 +1440,7 @@ impl AgentFSFuse {
             next_fh: AtomicU64::new(1),
             events: Default::default(),
             batch: false,
+            wal: None,
             pending: Vec::with_capacity(MAX_BATCH),
             deadline: None,
             buffers: Default::default(),
@@ -1446,7 +1538,7 @@ pub fn mount(
     opts: FuseMountOptions,
     runtime: Runtime,
 ) -> anyhow::Result<()> {
-    session(fs, opts, runtime, Default::default())?.run()?;
+    session(fs, opts, runtime, Default::default(), None)?.run()?;
     Ok(())
 }
 
@@ -1455,12 +1547,14 @@ pub(crate) fn session(
     opts: FuseMountOptions,
     runtime: Runtime,
     recorder: crate::cmd::workspace::events::Recorder,
+    wal: Option<WalHint>,
 ) -> anyhow::Result<crate::fuser::Session<impl crate::fuser::Filesystem + Send>> {
     // Raise fd limit to hard limit to prevent "too many open files" errors
     // when passthrough filesystems cache O_PATH file descriptors
     maximize_fd_limit();
 
     let mut fs = AgentFSFuse::new(fs, runtime);
+    fs.wal = wal;
     fs.batch = recorder.enabled()
         && recorder.mode == crate::cmd::workspace::EventMode::Precise
         && std::env::var("AGENTFS_WRITE_BATCH").as_deref() != Ok("0");
@@ -1506,6 +1600,35 @@ pub(crate) fn session(
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[test]
+    fn wal_hint_skips_missing_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("test-wal");
+        assert!(WalHint::from_wal(wal.to_str().unwrap()).is_none());
+        assert!(WalHint::from_wal(dir.path().to_str().unwrap()).is_none());
+        let target = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::os::unix::fs::symlink(target.path(), &wal).unwrap();
+        assert!(WalHint::from_wal(wal.to_str().unwrap()).is_none());
+    }
+
+    #[test]
+    fn wal_hint_stops_after_unsupported_fd() {
+        let mut hint = WalHint {
+            file: std::fs::File::open("/dev/null").unwrap(),
+            count: 0,
+            disabled: false,
+            submitted: 0,
+        };
+        for _ in 1..WAL_HINT_INTERVAL {
+            hint.committed();
+        }
+        assert!(!hint.disabled);
+        hint.committed();
+        assert!(hint.disabled);
+        hint.committed();
+        assert_eq!((hint.count, hint.submitted), (0, 0));
+    }
 
     #[test]
     fn retry_only_for_missing_peers_in_small_batches() {

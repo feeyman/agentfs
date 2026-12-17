@@ -135,8 +135,13 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
 
         let live_path = opts.db_path()?;
         let mut base = None;
-        let agentfs = match rt.block_on(open_agentfs(opts)) {
-            Ok(fs) => fs,
+        // Leave all live database handles inside the FUSE adapter and
+        // its runtime so they close before the extra WAL descriptor.
+        let (db_fs, local) = match rt.block_on(open_agentfs(opts)) {
+            Ok(db) => {
+                let local = !db.is_synced();
+                (db.fs, local)
+            }
             Err(SdkError::SchemaVersionMismatch { found, expected }) => {
                 anyhow::bail!("Filesystem {id_or_path} requires migration (schema {found}, expected {expected}). Run agentfs migrate {id_or_path}");
             }
@@ -147,7 +152,7 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
         let fs: Arc<dyn FileSystem> = rt.block_on(async {
             // Query base_path in a separate scope so connection is released
             let base_path: Option<String> = {
-                let conn = agentfs.get_connection().await?;
+                let conn = db_fs.get_connection().await?;
                 let query = "SELECT value FROM fs_overlay_config WHERE key = 'base_path'";
                 match conn.query(query, ()).await {
                     Ok(mut rows) => {
@@ -173,13 +178,13 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
                 let hostfs = HostFS::new(&base_path)?;
                 base = Some(base_path.clone());
                 let hostfs = hostfs.with_fuse_mountpoint(mountpoint_ino);
-                super::live_diff::serve(&live_path, &base_path, agentfs.fs.get_pool(), &live_mount);
-                let overlay = OverlayFS::new(Arc::new(hostfs), agentfs.fs);
+                super::live_diff::serve(&live_path, &base_path, db_fs.get_pool(), &live_mount);
+                let overlay = OverlayFS::new(Arc::new(hostfs), db_fs);
                 overlay.load().await?; // Load persisted whiteouts and origin mappings
                 Ok::<Arc<dyn FileSystem>, anyhow::Error>(Arc::new(overlay))
             } else {
                 // Plain AgentFS
-                Ok(Arc::new(agentfs.fs) as Arc<dyn FileSystem>)
+                Ok(Arc::new(db_fs) as Arc<dyn FileSystem>)
             }
         })?;
 
@@ -201,7 +206,15 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
             }
             _ => Default::default(),
         };
-        let mut session = crate::fuse::session(fs, fuse_opts, rt, recorder.clone())?;
+        let wal = if local
+            && recorder.enabled()
+            && args.event_mode == super::workspace::EventMode::Precise
+        {
+            crate::fuse::WalHint::open(&live_path)
+        } else {
+            None
+        };
+        let mut session = crate::fuse::session(fs, fuse_opts, rt, recorder.clone(), wal)?;
         if let Some(claim) = claim {
             claim.serve(
                 session, live_mount, base, first, &published, session_id, recorder,
