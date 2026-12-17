@@ -267,6 +267,11 @@ impl KernelConfig {
 /// This trait must be implemented to provide a userspace filesystem via FUSE.
 #[allow(clippy::too_many_arguments)]
 pub trait Filesystem {
+    fn batch_writes(&self) -> bool {
+        false
+    }
+    fn drain_writes(&mut self) {}
+
     /// Initialize filesystem.
     fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), c_int> {
         Ok(())

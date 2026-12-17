@@ -159,6 +159,11 @@ impl Stats {
 /// already resolved at open time.
 #[async_trait]
 pub trait File: Send + Sync {
+    /// Only native handles can participate in a single database transaction.
+    fn as_agentfs_file(&self) -> Option<&agentfs::AgentFSFile> {
+        None
+    }
+
     /// Pin a backing inode while a kernel file handle is outstanding.
     fn pin(&self) {}
 

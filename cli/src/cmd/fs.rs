@@ -117,13 +117,25 @@ pub async fn cat_filesystem(
     }
     let agentfs = open_agentfs(options).await?;
 
-    match agentfs.fs.read_file(path).await? {
-        Some(file) => {
-            stdout.write_all(&file)?;
-            Ok(())
+    // Bound the memory footprint even when a sparse file has a large hole.
+    let file = match agentfs.fs.open(path).await {
+        Ok(file) => file,
+        Err(agentfs_sdk::error::Error::Fs(agentfs_sdk::FsError::NotFound)) => {
+            anyhow::bail!("File not found: {}", path)
         }
-        None => anyhow::bail!("File not found: {}", path),
+        Err(err) => return Err(err.into()),
+    };
+    let mut offset = 0;
+    let size = file.fstat().await?.size as u64;
+    while offset < size {
+        let bytes = file.pread(offset, (size - offset).min(1024 * 1024)).await?;
+        if bytes.is_empty() {
+            break;
+        }
+        stdout.write_all(&bytes)?;
+        offset += bytes.len() as u64;
     }
+    Ok(())
 }
 
 pub async fn write_filesystem(

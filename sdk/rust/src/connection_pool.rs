@@ -43,6 +43,10 @@ struct ConnectionPoolInner {
 }
 
 impl ConnectionPool {
+    pub(crate) fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Create a new connection pool from a database.
     pub fn new(db: Database) -> Self {
         Self::with_timeout(DatabaseType::Local(db), DEFAULT_TIMEOUT)
@@ -137,6 +141,11 @@ pub struct PooledConnection {
 }
 
 impl PooledConnection {
+    /// Never hand a connection with an uncertain transaction state to a new caller.
+    pub(crate) fn discard(mut self) {
+        self.conn.take();
+    }
+
     /// Get a reference to the underlying connection.
     pub fn connection(&self) -> &Connection {
         self.conn.as_ref().expect("connection already taken")

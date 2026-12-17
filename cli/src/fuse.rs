@@ -99,7 +99,41 @@ struct OpenFile {
     file: BoxedFile,
 }
 
+const MAX_BATCH: usize = 8;
+const MAX_BATCH_WRITE: usize = 64 * 1024;
+
+// A second open file need not be an active writer. Use the kernel TID
+// only to choose the fast path, never to assign ownership to events.
+#[derive(Default)]
+struct Writers {
+    last: Option<u32>,
+    remaining: usize,
+}
+
+impl Writers {
+    fn observe(&mut self, tid: u32) -> bool {
+        if self.last.replace(tid).is_some_and(|last| last != tid) {
+            self.remaining = MAX_BATCH;
+        } else {
+            self.remaining = self.remaining.saturating_sub(1);
+        }
+        self.remaining > 0
+    }
+}
+
+struct PendingWrite {
+    file: BoxedFile,
+    offset: u64,
+    data: Vec<u8>,
+    event: Option<crate::cmd::workspace::events::WriteEvent>,
+    reply: ReplyWrite,
+}
+
 struct AgentFSFuse {
+    batch: bool,
+    pending: Vec<PendingWrite>,
+    writers: Writers,
+    counts: Option<[u64; MAX_BATCH + 1]>,
     events: crate::cmd::workspace::events::Capture,
     fs: Arc<dyn FileSystem>,
     runtime: Runtime,
@@ -110,6 +144,60 @@ struct AgentFSFuse {
 }
 
 impl Filesystem for AgentFSFuse {
+    fn batch_writes(&self) -> bool {
+        self.writers.remaining > 0
+    }
+
+    fn drain_writes(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Some(counts) = &mut self.counts {
+            counts[self.pending.len()] += 1;
+        }
+        let result = if let [w] = &self.pending[..] {
+            self.runtime
+                .block_on(w.file.pwrite(w.offset, &w.data))
+                .map(|_| vec![Ok(())])
+        } else {
+            let writes: Vec<_> = self
+                .pending
+                .iter()
+                .map(|w| {
+                    (
+                        w.file
+                            .as_agentfs_file()
+                            .expect("native handle checked at enqueue"),
+                        w.offset,
+                        w.data.as_slice(),
+                    )
+                })
+                .collect();
+            self.runtime
+                .block_on(agentfs_sdk::filesystem::agentfs::AgentFSFile::write_batch(
+                    &writes,
+                ))
+        };
+        for (i, w) in self.pending.drain(..).enumerate() {
+            let errno = match &result {
+                Ok(outcomes) => outcomes[i].as_ref().err().map(error_to_errno).unwrap_or(0),
+                Err(err) => error_to_errno(err),
+            };
+            self.events.finish_write(w.event, errno);
+            if errno == 0 {
+                w.reply.written(w.data.len() as u32);
+            } else {
+                w.reply.error(errno);
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        if let Some(counts) = self.counts {
+            eprintln!("batch counts {counts:?}");
+        }
+    }
+
     /// Initialize the filesystem and enable performance optimizations.
     ///
     /// - Async read: allows the kernel to issue multiple read requests in parallel,
@@ -1013,6 +1101,8 @@ impl Filesystem for AgentFSFuse {
         let file = {
             let open_files = self.open_files.lock();
             let Some(open_file) = open_files.get(&fh) else {
+                drop(open_files);
+                self.drain_writes();
                 self.events.finish_write(event, libc::EBADF);
                 reply.error(libc::EBADF);
                 return;
@@ -1020,6 +1110,28 @@ impl Filesystem for AgentFSFuse {
             open_file.file.clone()
         };
 
+        if self.batch
+            && data.len() <= MAX_BATCH_WRITE
+            && offset >= 0
+            && self.writers.observe(req.pid())
+            && file.as_agentfs_file().is_some()
+        {
+            self.pending.push(PendingWrite {
+                file,
+                offset: offset as u64,
+                data: data.to_vec(),
+                event,
+                reply,
+            });
+            if self.pending.len() == MAX_BATCH {
+                self.drain_writes();
+            }
+            return;
+        }
+        self.drain_writes();
+        if let Some(counts) = &mut self.counts {
+            counts[1] += 1;
+        }
         let data_len = data.len();
         let result = self.runtime.block_on(file.pwrite(offset as u64, data));
 
@@ -1087,7 +1199,14 @@ impl Filesystem for AgentFSFuse {
     ) {
         tracing::debug!("FUSE::release: fh={}", fh);
         self.events.released(_ino);
-        let released = self.open_files.lock().remove(&fh);
+        let released = {
+            let mut files = self.open_files.lock();
+            let handle = files.remove(&fh);
+            if files.is_empty() {
+                self.writers = Writers::default();
+            }
+            handle
+        };
         if let Some(handle) = released {
             if let Err(e) = self.runtime.block_on(handle.file.unpin()) {
                 tracing::warn!("Could not release backing inode: {e}");
@@ -1184,6 +1303,10 @@ impl AgentFSFuse {
             open_files: Arc::new(Mutex::new(HashMap::new())),
             next_fh: AtomicU64::new(1),
             events: Default::default(),
+            batch: false,
+            pending: Vec::new(),
+            writers: Writers::default(),
+            counts: None,
         }
     }
 
@@ -1291,6 +1414,12 @@ pub(crate) fn session(
     maximize_fd_limit();
 
     let mut fs = AgentFSFuse::new(fs, runtime);
+    fs.batch = recorder.enabled()
+        && recorder.mode == crate::cmd::workspace::EventMode::Precise
+        && std::env::var("AGENTFS_WRITE_BATCH").as_deref() != Ok("0");
+    if std::env::var("AGENTFS_WRITE_BATCH_STATS").as_deref() == Ok("1") {
+        fs.counts = Some([0; MAX_BATCH + 1]);
+    }
     fs.events.recorder = recorder;
 
     let mut mount_opts = vec![
@@ -1325,4 +1454,25 @@ pub(crate) fn session(
         &opts.mountpoint,
         &mount_opts,
     )?)
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn only_mixed_writer_threads_enable_batching() {
+        let mut writers = Writers::default();
+        for _ in 0..1000 {
+            assert!(!writers.observe(1));
+        }
+        assert!(writers.observe(2));
+        for _ in 1..MAX_BATCH {
+            assert!(writers.observe(2));
+        }
+        assert!(!writers.observe(2));
+        for i in 0..100 {
+            assert!(writers.observe(i % 2 + 1));
+        }
+    }
 }

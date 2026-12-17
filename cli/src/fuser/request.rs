@@ -85,7 +85,11 @@ impl<'a> Request<'a> {
         &self,
         se: &mut Session<FS>,
     ) -> Result<Option<Response<'_>>, Errno> {
-        let op = self.request.operation().map_err(|_| Errno::ENOSYS)?;
+        let op = self.request.operation();
+        if !matches!(op, Ok(ll::Operation::Write(_))) {
+            se.filesystem.drain_writes();
+        }
+        let op = op.map_err(|_| Errno::ENOSYS)?;
         // Implement allow_root & access check for auto_unmount
         if (se.allowed == SessionACL::RootAndOwner
             && self.request.uid() != se.session_owner

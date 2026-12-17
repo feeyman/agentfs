@@ -102,6 +102,10 @@ pub struct AgentFSFile {
 
 #[async_trait]
 impl File for AgentFSFile {
+    fn as_agentfs_file(&self) -> Option<&Self> {
+        Some(self)
+    }
+
     fn pin(&self) {
         self.pins.0.lock().unwrap().entry(self.ino).or_default().0 += 1;
     }
@@ -137,99 +141,7 @@ impl File for AgentFSFile {
     async fn pread(&self, offset: u64, size: u64) -> Result<Vec<u8>> {
         let conn = self.pool.get_connection().await?;
 
-        // Get the file size to avoid returning data beyond EOF
-        let mut size_stmt = conn
-            .prepare_cached("SELECT size FROM fs_inode WHERE ino = ?")
-            .await?;
-        let mut size_rows = size_stmt.query((self.ino,)).await?;
-        let file_size = if let Some(row) = size_rows.next().await? {
-            row.get_value(0)
-                .ok()
-                .and_then(|v| v.as_integer().copied())
-                .unwrap_or(0) as u64
-        } else {
-            0
-        };
-
-        // If offset is at or beyond EOF, return empty
-        if offset >= file_size {
-            return Ok(Vec::new());
-        }
-
-        // Limit size to not exceed EOF
-        let size = std::cmp::min(size, file_size - offset);
-
-        let chunk_size = self.chunk_size as u64;
-        let start_chunk = offset / chunk_size;
-        let end_chunk = (offset + size).saturating_sub(1) / chunk_size;
-
-        let mut stmt = conn
-            .prepare_cached("SELECT chunk_index, data FROM fs_data WHERE ino = ? AND chunk_index >= ? AND chunk_index <= ? ORDER BY chunk_index")
-            .await?;
-        let mut rows = stmt
-            .query((self.ino, start_chunk as i64, end_chunk as i64))
-            .await?;
-
-        let mut result = Vec::with_capacity(size as usize);
-        let start_offset_in_chunk = (offset % chunk_size) as usize;
-        let mut next_expected_chunk = start_chunk;
-
-        while let Some(row) = rows.next().await? {
-            let chunk_index = row
-                .get_value(0)
-                .ok()
-                .and_then(|v| v.as_integer().copied())
-                .unwrap_or(0) as u64;
-
-            // Fill gaps with zeros for sparse files
-            while next_expected_chunk < chunk_index && result.len() < size as usize {
-                let skip = if next_expected_chunk == start_chunk {
-                    start_offset_in_chunk
-                } else {
-                    0
-                };
-                let zeros_needed =
-                    std::cmp::min(chunk_size as usize - skip, size as usize - result.len());
-                result.extend(std::iter::repeat_n(0u8, zeros_needed));
-                next_expected_chunk += 1;
-            }
-
-            if let Ok(Value::Blob(chunk_data)) = row.get_value(1) {
-                let skip = if chunk_index == start_chunk {
-                    start_offset_in_chunk
-                } else {
-                    0
-                };
-                if skip >= chunk_data.len() {
-                    // Chunk is smaller than skip offset, fill with zeros
-                    let zeros_needed =
-                        std::cmp::min(chunk_size as usize - skip, size as usize - result.len());
-                    result.extend(std::iter::repeat_n(0u8, zeros_needed));
-                } else {
-                    let remaining = size as usize - result.len();
-                    let take = std::cmp::min(chunk_data.len() - skip, remaining);
-                    result.extend_from_slice(&chunk_data[skip..skip + take]);
-
-                    // If chunk is smaller than chunk_size, pad with zeros
-                    let chunk_end = skip + take;
-                    if chunk_end < chunk_size as usize && result.len() < size as usize {
-                        let zeros_needed = std::cmp::min(
-                            chunk_size as usize - chunk_end,
-                            size as usize - result.len(),
-                        );
-                        result.extend(std::iter::repeat_n(0u8, zeros_needed));
-                    }
-                }
-            }
-            next_expected_chunk = chunk_index + 1;
-        }
-
-        // Fill any remaining space with zeros (for sparse file tail or missing chunks at end)
-        if result.len() < size as usize {
-            result.resize(size as usize, 0);
-        }
-
-        Ok(result)
+        Self::read_at(&conn, self.ino, self.chunk_size, offset, size).await
     }
 
     async fn pwrite(&self, offset: u64, data: &[u8]) -> Result<()> {
@@ -237,29 +149,7 @@ impl File for AgentFSFile {
             return Ok(());
         }
 
-        let conn = self.pool.get_connection().await?;
-        let txn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).await?;
-        // Write the actual data (sparse gaps are handled by pread which fills
-        // missing chunks with zeros, so no need to zero-fill here)
-        self.write_data_at_offset_with_conn(&conn, offset, data)
-            .await?;
-
-        // Update file size and mtime
-        // Extend in the same UPDATE to avoid a size lookup for every FUSE write.
-        let end = offset + data.len() as u64;
-        let dur = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        let now_secs = dur.as_secs() as i64;
-        let now_nsec = dur.subsec_nanos() as i64;
-        let mut stmt = conn
-            .prepare_cached(
-                "UPDATE fs_inode SET size = max(size, ?), mtime = ?, mtime_nsec = ? WHERE ino = ?",
-            )
-            .await?;
-        stmt.execute((end as i64, now_secs, now_nsec, self.ino))
-            .await?;
-        txn.commit().await?;
-
-        Ok(())
+        Self::try_writes(&[(self, offset, data)]).await?
     }
 
     async fn truncate(&self, new_size: u64) -> Result<()> {
@@ -377,6 +267,193 @@ impl File for AgentFSFile {
 }
 
 impl AgentFSFile {
+    async fn read_at(
+        conn: &Connection,
+        ino: i64,
+        chunk_size: usize,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>> {
+        // Get the file size to avoid returning data beyond EOF
+        let mut size_stmt = conn
+            .prepare_cached("SELECT size FROM fs_inode WHERE ino = ?")
+            .await?;
+        let mut size_rows = size_stmt.query((ino,)).await?;
+        let file_size = if let Some(row) = size_rows.next().await? {
+            row.get_value(0)
+                .ok()
+                .and_then(|v| v.as_integer().copied())
+                .unwrap_or(0) as u64
+        } else {
+            0
+        };
+
+        // If offset is at or beyond EOF, return empty
+        if offset >= file_size {
+            return Ok(Vec::new());
+        }
+
+        // Limit size to not exceed EOF
+        let size = std::cmp::min(size, file_size - offset);
+
+        let chunk_size = chunk_size as u64;
+        let start_chunk = offset / chunk_size;
+        let end_chunk = (offset + size).saturating_sub(1) / chunk_size;
+
+        let mut stmt = conn
+            .prepare_cached("SELECT chunk_index, data FROM fs_data WHERE ino = ? AND chunk_index >= ? AND chunk_index <= ? ORDER BY chunk_index")
+            .await?;
+        let mut rows = stmt
+            .query((ino, start_chunk as i64, end_chunk as i64))
+            .await?;
+
+        let mut result = Vec::new();
+        let capacity =
+            usize::try_from(size).map_err(|_| Error::Internal("read too large".into()))?;
+        result
+            .try_reserve_exact(capacity)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        let start_offset_in_chunk = (offset % chunk_size) as usize;
+        let mut next_expected_chunk = start_chunk;
+
+        while let Some(row) = rows.next().await? {
+            let chunk_index = row
+                .get_value(0)
+                .ok()
+                .and_then(|v| v.as_integer().copied())
+                .unwrap_or(0) as u64;
+
+            // Fill gaps with zeros for sparse files
+            while next_expected_chunk < chunk_index && result.len() < size as usize {
+                let skip = if next_expected_chunk == start_chunk {
+                    start_offset_in_chunk
+                } else {
+                    0
+                };
+                let zeros_needed =
+                    std::cmp::min(chunk_size as usize - skip, size as usize - result.len());
+                result.extend(std::iter::repeat_n(0u8, zeros_needed));
+                next_expected_chunk += 1;
+            }
+
+            if let Ok(Value::Blob(chunk_data)) = row.get_value(1) {
+                let skip = if chunk_index == start_chunk {
+                    start_offset_in_chunk
+                } else {
+                    0
+                };
+                if skip >= chunk_data.len() {
+                    // Chunk is smaller than skip offset, fill with zeros
+                    let zeros_needed =
+                        std::cmp::min(chunk_size as usize - skip, size as usize - result.len());
+                    result.extend(std::iter::repeat_n(0u8, zeros_needed));
+                } else {
+                    let remaining = size as usize - result.len();
+                    let take = std::cmp::min(chunk_data.len() - skip, remaining);
+                    result.extend_from_slice(&chunk_data[skip..skip + take]);
+
+                    // If chunk is smaller than chunk_size, pad with zeros
+                    let chunk_end = skip + take;
+                    if chunk_end < chunk_size as usize && result.len() < size as usize {
+                        let zeros_needed = std::cmp::min(
+                            chunk_size as usize - chunk_end,
+                            size as usize - result.len(),
+                        );
+                        result.extend(std::iter::repeat_n(0u8, zeros_needed));
+                    }
+                }
+            }
+            next_expected_chunk = chunk_index + 1;
+        }
+
+        // Fill any remaining space with zeros (for sparse file tail or missing chunks at end)
+        if result.len() < size as usize {
+            result.resize(size as usize, 0);
+        }
+
+        Ok(result)
+    }
+
+    /// Return one outcome per request in submission order. A shared transaction
+    /// error applies to every request. No success is visible before commit.
+    pub async fn write_batch(writes: &[(&Self, u64, &[u8])]) -> Result<Vec<Result<()>>> {
+        let Some((first, _, _)) = writes.first() else {
+            return Ok(Vec::new());
+        };
+        if writes
+            .iter()
+            .any(|(file, _, _)| !first.pool.same_pool(&file.pool))
+        {
+            return Err(Error::Internal("mixed database pools".into()));
+        }
+        match Self::try_writes(writes).await? {
+            Ok(()) => Ok(writes.iter().map(|_| Ok(())).collect()),
+            Err(err) if writes.len() == 1 => Ok(vec![Err(err)]),
+            Err(_) => {
+                // Only a confirmed rollback reaches this branch. Replay even the
+                // failing request: earlier requests can affect later outcomes.
+                let mut results = Vec::with_capacity(writes.len());
+                for &(file, offset, data) in writes {
+                    results.push(file.pwrite(offset, data).await);
+                }
+                Ok(results)
+            }
+        }
+    }
+
+    // Inner error = statement failed and ROLLBACK succeeded. Outer error =
+    // connection, BEGIN, ROLLBACK or COMMIT failed. Never replay the latter.
+    async fn try_writes(writes: &[(&Self, u64, &[u8])]) -> Result<Result<()>> {
+        let conn = writes[0].0.pool.get_connection().await?;
+        let txn = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).await?;
+        for &(file, offset, data) in writes {
+            if data.is_empty() {
+                continue;
+            }
+            if let Err(err) = file.write_in_transaction(&conn, offset, data).await {
+                if let Err(rollback) = txn.rollback().await {
+                    conn.discard();
+                    return Err(rollback.into());
+                }
+                return Ok(Err(err));
+            }
+        }
+        if let Err(err) = txn.commit().await {
+            conn.discard();
+            return Err(err.into());
+        }
+        Ok(Ok(()))
+    }
+
+    async fn write_in_transaction(
+        &self,
+        conn: &Connection,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .and_then(|end| i64::try_from(end).ok())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // Write the actual data (sparse gaps are handled by pread which fills
+        // missing chunks with zeros, so no need to zero-fill here)
+        self.write_data_at_offset_with_conn(conn, offset, data)
+            .await?;
+
+        // Update file size and mtime
+        // Extend in the same UPDATE to avoid a size lookup for every FUSE write.
+        let dur = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let now_secs = dur.as_secs() as i64;
+        let now_nsec = dur.subsec_nanos() as i64;
+        let mut stmt = conn
+            .prepare_cached(
+                "UPDATE fs_inode SET size = max(size, ?), mtime = ?, mtime_nsec = ? WHERE ino = ?",
+            )
+            .await?;
+        stmt.execute((end, now_secs, now_nsec, self.ino)).await?;
+        Ok(())
+    }
+
     /// Write data at a specific offset, handling chunk boundaries.
     /// Uses a provided connection to allow reuse within a transaction.
     async fn write_data_at_offset_with_conn(
@@ -1358,27 +1435,7 @@ impl AgentFS {
 
     /// Read data from a file
     pub async fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        let conn = self.pool.get_connection().await?;
-        let ino = match self.resolve_path_with_conn(&conn, path).await? {
-            Some(ino) => ino,
-            None => return Ok(None),
-        };
-
-        let mut rows = conn
-            .query(
-                "SELECT data FROM fs_data WHERE ino = ? ORDER BY chunk_index",
-                (ino,),
-            )
-            .await?;
-
-        let mut data = Vec::new();
-        while let Some(row) = rows.next().await? {
-            if let Ok(Value::Blob(chunk)) = row.get_value(0) {
-                data.extend_from_slice(&chunk);
-            }
-        }
-
-        Ok(Some(data))
+        self.pread(path, 0, u64::MAX).await
     }
 
     /// Reads from a file at a given offset.
@@ -1394,38 +1451,9 @@ impl AgentFS {
             None => return Ok(None),
         };
 
-        // Calculate which chunks we need
-        let chunk_size = self.chunk_size as u64;
-        let start_chunk = offset / chunk_size;
-        let end_chunk = (offset + size).saturating_sub(1) / chunk_size;
-
-        let mut rows = conn
-            .query(
-                "SELECT chunk_index, data FROM fs_data WHERE ino = ? AND chunk_index >= ? AND chunk_index <= ? ORDER BY chunk_index",
-                (ino, start_chunk as i64, end_chunk as i64),
-            )
-            .await?;
-
-        let mut result = Vec::with_capacity(size as usize);
-        let start_offset_in_chunk = (offset % chunk_size) as usize;
-
-        while let Some(row) = rows.next().await? {
-            if let Ok(Value::Blob(chunk_data)) = row.get_value(1) {
-                let skip = if result.is_empty() {
-                    start_offset_in_chunk
-                } else {
-                    0
-                };
-                if skip >= chunk_data.len() {
-                    continue;
-                }
-                let remaining = size as usize - result.len();
-                let take = std::cmp::min(chunk_data.len() - skip, remaining);
-                result.extend_from_slice(&chunk_data[skip..skip + take]);
-            }
-        }
-
-        Ok(Some(result))
+        AgentFSFile::read_at(&conn, ino, self.chunk_size, offset, size)
+            .await
+            .map(Some)
     }
 
     /// Writes to a file at a given offset.

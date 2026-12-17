@@ -8,6 +8,8 @@
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, warn};
 use nix::unistd::geteuid;
+use rustix::event::{poll, PollFd, PollFlags};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -160,6 +162,9 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(&mut self) -> io::Result<()> {
+        // A pending write must never wait for the next kernel request.
+        // Nonblocking reads avoid races with cancellation after poll().
+        let mut batch = false;
         let notify_rx = self.notify_rx.take().expect("run() called more than once");
         let notifier = self.notifier();
         let notify_handle = thread::spawn(move || {
@@ -186,6 +191,18 @@ impl<FS: Filesystem> Session<FS> {
         let buf = aligned_sub_buf(&mut buffer, std::mem::align_of::<abi::fuse_in_header>());
         let mut result = Ok(());
         loop {
+            let enabled = self.filesystem.batch_writes();
+            if enabled != batch {
+                let change = fcntl_getfl(&self.ch).and_then(|mut flags| {
+                    flags.set(OFlags::NONBLOCK, enabled);
+                    fcntl_setfl(&self.ch, flags)
+                });
+                if let Err(err) = change {
+                    result = Err(err.into());
+                    break;
+                }
+                batch = enabled;
+            }
             // Read the next request from the given channel to kernel driver
             // The kernel driver makes sure that we get exactly one request per read
             match self.ch.receive(buf) {
@@ -195,6 +212,16 @@ impl<FS: Filesystem> Session<FS> {
                         Some(req) => req.dispatch(self),
                         // Quit loop on illegal request
                         None => break,
+                    }
+                }
+                Err(err) if batch && err.kind() == io::ErrorKind::WouldBlock => {
+                    self.filesystem.drain_writes();
+                    let mut fds = [PollFd::new(&self.ch, PollFlags::IN)];
+                    if let Err(err) = poll(&mut fds, None) {
+                        if err != rustix::io::Errno::INTR {
+                            result = Err(err.into());
+                            break;
+                        }
                     }
                 }
                 Err(err) => match err.raw_os_error() {
@@ -213,6 +240,7 @@ impl<FS: Filesystem> Session<FS> {
             }
         }
 
+        self.filesystem.drain_writes();
         // Drop all senders to close the channel, then join the notify thread
         // to ensure in-flight invalidations are flushed before returning.
         drop(deferred);
