@@ -5,7 +5,7 @@ use super::*;
 use parking_lot::Mutex;
 pub use query::{events, EventArgs};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, os::unix::fs::FileExt, sync::Arc};
 pub(crate) use store::Journal;
 use uuid::Uuid;
 
@@ -14,7 +14,23 @@ pub(crate) struct Recorder {
     journal: Option<Arc<Journal>>,
     pub(crate) mode: EventMode,
     pub(crate) warning: Option<String>,
-    members: Arc<Mutex<HashMap<u32, (u64, Arc<Member>)>>>,
+    members: Arc<Mutex<HashMap<u32, Arc<RegisteredMember>>>>,
+}
+
+struct RegisteredMember {
+    member: Member,
+    ticks: u64,
+    stat: fs::File,
+}
+
+impl RegisteredMember {
+    fn identify(&self) -> Result<(u32, u64)> {
+        // An open proc entry refers to this process, even if its PID is
+        // later reused. Re-read it to catch exit and reparenting.
+        let mut buf = [0; 4096];
+        let n = self.stat.read_at(&mut buf, 0)?;
+        parse_stat(&buf[..n])
+    }
 }
 
 impl Recorder {
@@ -46,7 +62,15 @@ impl Recorder {
     }
 
     pub(super) fn online(&self, member: &Member) -> bool {
-        let Ok((parent, ticks)) = process(member.pid) else {
+        let Ok(stat) = fs::File::open(format!("/proc/{}/stat", member.pid)) else {
+            return false;
+        };
+        let mut registration = RegisteredMember {
+            member: member.clone(),
+            ticks: 0,
+            stat,
+        };
+        let Ok((parent, ticks)) = registration.identify() else {
             return false;
         };
         if parent != member.launcher_pid {
@@ -56,7 +80,8 @@ impl Recorder {
             return true;
         }
         let mut members = self.members.lock();
-        members.insert(member.pid, (ticks, Arc::new(member.clone())));
+        registration.ticks = ticks;
+        members.insert(member.pid, Arc::new(registration));
         self.log(json!({"kind":"member","op":"JOIN","member":member,"start_ticks":ticks}));
         true
     }
@@ -65,7 +90,7 @@ impl Recorder {
         let mut members = self.members.lock();
         if members
             .get(&member.pid)
-            .is_some_and(|(_, m)| m.agent_id == member.agent_id)
+            .is_some_and(|m| m.member.agent_id == member.agent_id)
         {
             members.remove(&member.pid);
             self.log(json!({"kind":"member","op":"LEAVE","agent_id":member.agent_id,"name":member.name,"pid":member.pid}));
@@ -83,34 +108,53 @@ impl Recorder {
         if cached {
             return unknown("writeback");
         }
-        // A registered leader is already a TGID. Always recheck its parent
-        // and start time below, even for adjacent writes to the same handle.
-        let leader = self.members.lock().contains_key(&tid);
-        let Some(mut pid) = (if leader { Some(tid) } else { tgid(tid) }) else {
+        if let Some(member) = self.registered(tid) {
+            return self.identify_member(tid, tid, 0, member);
+        }
+        let Some(mut pid) = tgid(tid) else {
             return unknown("unavailable");
         };
         for depth in 0..64 {
-            let Ok((parent, ticks)) = process(pid) else {
+            if let Some(member) = self.registered(pid) {
+                return self.identify_member(tid, pid, depth, member);
+            }
+            let Ok((parent, _)) = process(pid) else {
                 return unknown("unavailable");
             };
-            if let Some((expected, m)) = self.members.lock().get(&pid) {
-                if *expected != ticks || parent != m.launcher_pid {
-                    return unknown("pid_reused");
-                }
-                return Actor::Member {
-                    tid,
-                    pid,
-                    ticks,
-                    depth,
-                    member: Arc::clone(m),
-                };
-            }
             if parent <= 1 {
                 return unknown("unregistered");
             }
             pid = parent;
         }
         unknown("ambiguous")
+    }
+
+    fn registered(&self, pid: u32) -> Option<Arc<RegisteredMember>> {
+        self.members.lock().get(&pid).cloned()
+    }
+
+    fn identify_member(
+        &self,
+        tid: u32,
+        pid: u32,
+        depth: u32,
+        member: Arc<RegisteredMember>,
+    ) -> Actor {
+        match member.identify() {
+            Ok((parent, ticks))
+                if ticks == member.ticks && parent == member.member.launcher_pid =>
+            {
+                Actor::Member {
+                    tid,
+                    pid,
+                    ticks,
+                    depth,
+                    member,
+                }
+            }
+            Ok(_) => Actor::Unknown(tid, "pid_reused"),
+            Err(_) => Actor::Unknown(tid, "unavailable"),
+        }
     }
 }
 
@@ -121,7 +165,7 @@ enum Actor {
         pid: u32,
         ticks: u64,
         depth: u32,
-        member: Arc<Member>,
+        member: Arc<RegisteredMember>,
     },
 }
 
@@ -139,7 +183,7 @@ impl Actor {
                 member,
             } => json!({
                 "pid":tid,"member_pid":pid,"start_ticks":ticks,"depth":depth,
-                "agent_id":member.agent_id,"name":member.name,"reason":null,
+                "agent_id":member.member.agent_id,"name":member.member.name,"reason":null,
                 "attribution":if depth == 0 { "direct" } else { "descendant" }
             }),
         }
@@ -178,13 +222,20 @@ impl WriteEvent {
 }
 
 fn process(pid: u32) -> Result<(u32, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let mut fields = stat
-        .rsplit_once(')')
-        .context("invalid proc stat")?
-        .1
-        .split_whitespace();
-    let parent = fields.nth(1).context("missing parent")?.parse()?;
+    parse_stat(&fs::read(format!("/proc/{pid}/stat"))?)
+}
+
+fn parse_stat(stat: &[u8]) -> Result<(u32, u64)> {
+    // Only parse the ASCII fields after comm. Process names can contain ')'
+    // or arbitrary bytes, including invalid UTF-8.
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .context("invalid proc stat")?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
+    let state = fields.next().context("missing process state")?;
+    ensure!(!matches!(state, "Z" | "X" | "x"), "process has exited");
+    let parent = fields.next().context("missing parent")?.parse()?;
     let ticks = fields.nth(17).context("missing start time")?.parse()?;
     Ok((parent, ticks))
 }
@@ -462,6 +513,55 @@ pub(crate) struct Change {
 mod tests {
     use super::*;
     #[test]
+    fn stat_accepts_non_utf8_comm_and_rejects_exited_tasks() {
+        let mut stat = b"123 (more) \xff) S 42".to_vec();
+        for _ in 0..17 {
+            stat.extend_from_slice(b" 0");
+        }
+        stat.extend_from_slice(b" 9876");
+        assert_eq!(parse_stat(&stat).unwrap(), (42, 9876));
+        let state = stat.iter().rposition(|&byte| byte == b'S').unwrap();
+        stat[state] = b'Z';
+        assert!(parse_stat(&stat).is_err());
+    }
+
+    #[test]
+    fn exited_member_cannot_be_attributed_through_saved_stat_file() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stat = fs::File::open(format!("/proc/{pid}/stat")).unwrap();
+        let (launcher_pid, ticks) = process(pid).unwrap();
+        let member = Member {
+            launcher_pid,
+            pid,
+            agent_id: "member".into(),
+            name: "demo".into(),
+            started_at: String::new(),
+            status: "online".into(),
+        };
+        let recorder = Recorder::default();
+        recorder.members.lock().insert(
+            pid,
+            Arc::new(RegisteredMember {
+                member,
+                ticks,
+                stat,
+            }),
+        );
+        let before_exit = recorder.identify(pid, false).json();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(before_exit["agent_id"], "member");
+        assert_eq!(
+            recorder.identify(pid, false).json()["reason"],
+            "unavailable"
+        );
+    }
+
+    #[test]
     fn reject_recycled_process_and_writeback() {
         let recorder = Recorder::default();
         let pid = std::process::id();
@@ -474,10 +574,14 @@ mod tests {
             started_at: String::new(),
             status: "online".into(),
         };
-        recorder
-            .members
-            .lock()
-            .insert(pid, (ticks + 1, Arc::new(member)));
+        recorder.members.lock().insert(
+            pid,
+            Arc::new(RegisteredMember {
+                member,
+                ticks: ticks + 1,
+                stat: fs::File::open(format!("/proc/{pid}/stat")).unwrap(),
+            }),
+        );
         assert_eq!(recorder.identify(pid, false).json()["reason"], "pid_reused");
         assert_eq!(recorder.identify(pid, true).json()["reason"], "writeback");
     }
