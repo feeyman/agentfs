@@ -57,7 +57,7 @@ pub struct MountArgs {
 #[cfg(target_os = "linux")]
 pub fn mount(args: MountArgs) -> Result<()> {
     match args.backend {
-        MountBackend::Fuse => mount_fuse(args),
+        MountBackend::Fuse => mount_fuse(args, None),
         MountBackend::Nfs => {
             let rt = crate::get_runtime();
             rt.block_on(mount_nfs_backend(args))
@@ -84,25 +84,8 @@ pub fn mount(args: MountArgs) -> Result<()> {
 
 /// Mount the agent filesystem using FUSE (Linux only).
 #[cfg(target_os = "linux")]
-fn mount_fuse(args: MountArgs) -> Result<()> {
+pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>) -> Result<()> {
     let opts = AgentFSOptions::resolve(&args.id_or_path)?;
-
-    // Check schema version before daemonizing. This allows us to show the error
-    // message to the user directly, rather than having it appear in daemon logs.
-    {
-        let rt = crate::get_runtime();
-        let db_path = opts.db_path()?;
-        let result: Result<(), SdkError> = rt.block_on(async {
-            let db = turso::Builder::new_local(&db_path).build().await?;
-            let conn = db.connect()?;
-            agentfs_sdk::schema::check_schema_version(&conn).await?;
-            Ok(())
-        });
-        if let Err(SdkError::SchemaVersionMismatch { found, expected }) = result {
-            exit_schema_version_mismatch(&found, &expected, &args.id_or_path);
-        }
-    }
-
     let fsname = format!(
         "agentfs:{}",
         std::fs::canonicalize(&args.id_or_path)
@@ -134,13 +117,26 @@ fn mount_fuse(args: MountArgs) -> Result<()> {
 
     let id_or_path = args.id_or_path.clone();
     let live_mount = mountpoint.clone();
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let published = ready.clone();
     let mount = move || {
         let rt = crate::get_runtime();
+        // Claim the file before any schema query. Only the daemon opens the DB.
+        let claim = if id_or_path == ":memory:" {
+            None
+        } else {
+            Some(super::workspace::Claim::acquire(
+                &opts.db_path()?,
+                first.as_ref(),
+            )?)
+        };
+
         let live_path = opts.db_path()?;
+        let mut base = None;
         let agentfs = match rt.block_on(open_agentfs(opts)) {
             Ok(fs) => fs,
             Err(SdkError::SchemaVersionMismatch { found, expected }) => {
-                exit_schema_version_mismatch(&found, &expected, &id_or_path);
+                anyhow::bail!("Filesystem {id_or_path} requires migration (schema {found}, expected {expected}). Run agentfs migrate {id_or_path}");
             }
             Err(e) => return Err(e.into()),
         };
@@ -173,6 +169,7 @@ fn mount_fuse(args: MountArgs) -> Result<()> {
                 // Create OverlayFS with HostFS base, loading existing whiteouts
                 eprintln!("Using overlay filesystem with base: {}", base_path);
                 let hostfs = HostFS::new(&base_path)?;
+                base = Some(base_path.clone());
                 let hostfs = hostfs.with_fuse_mountpoint(mountpoint_ino);
                 super::live_diff::serve(&live_path, &base_path, agentfs.fs.get_pool(), &live_mount);
                 let overlay = OverlayFS::new(Arc::new(hostfs), agentfs.fs);
@@ -184,7 +181,13 @@ fn mount_fuse(args: MountArgs) -> Result<()> {
             }
         })?;
 
-        crate::fuse::mount(fs, fuse_opts, rt)
+        let mut session = crate::fuse::session(fs, fuse_opts, rt)?;
+        if let Some(claim) = claim {
+            claim.serve(session, live_mount, base, first, &published)
+        } else {
+            published.store(true, std::sync::atomic::Ordering::Release);
+            Ok(session.run()?)
+        }
     };
 
     if args.foreground {
@@ -192,7 +195,7 @@ fn mount_fuse(args: MountArgs) -> Result<()> {
     } else {
         crate::daemon::daemonize(
             mount,
-            move || is_mounted(&mountpoint),
+            move || ready.load(std::sync::atomic::Ordering::Acquire) && is_mounted(&mountpoint),
             std::time::Duration::from_secs(10),
         )
     }

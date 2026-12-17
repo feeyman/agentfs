@@ -41,7 +41,7 @@ pub use request::Request;
 pub use session::{BackgroundSession, Session, SessionACL, SessionUnmounter};
 
 use ll::fuse_abi::consts::*;
-use mnt::mount_options::check_option_conflicts;
+pub(crate) use mnt::mount_options::check_option_conflicts;
 use session::MAX_WRITE_SIZE;
 
 mod channel;

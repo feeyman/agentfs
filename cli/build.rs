@@ -26,6 +26,9 @@ fn main() {
             }
         })
         .map(|v| v.trim().to_string())
+        // Development builds after a version bump must not advertise the
+        // previous release's capabilities.
+        .filter(|v| v.starts_with(env!("CARGO_PKG_VERSION")))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
     println!("cargo:rustc-env=AGENTFS_VERSION={}", version);

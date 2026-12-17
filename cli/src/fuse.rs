@@ -1179,6 +1179,15 @@ pub fn mount(
     opts: FuseMountOptions,
     runtime: Runtime,
 ) -> anyhow::Result<()> {
+    session(fs, opts, runtime)?.run()?;
+    Ok(())
+}
+
+pub(crate) fn session(
+    fs: Arc<dyn FileSystem>,
+    opts: FuseMountOptions,
+    runtime: Runtime,
+) -> anyhow::Result<crate::fuser::Session<impl crate::fuser::Filesystem + Send>> {
     // Raise fd limit to hard limit to prevent "too many open files" errors
     // when passthrough filesystems cache O_PATH file descriptors
     maximize_fd_limit();
@@ -1211,7 +1220,10 @@ pub fn mount(
         mount_opts.push(MountOption::AllowRoot);
     }
 
-    crate::fuser::mount2(fs, &opts.mountpoint, &mount_opts)?;
-
-    Ok(())
+    crate::fuser::check_option_conflicts(&mount_opts)?;
+    Ok(crate::fuser::Session::new(
+        fs,
+        &opts.mountpoint,
+        &mount_opts,
+    )?)
 }

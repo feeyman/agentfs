@@ -238,12 +238,31 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Execute a command with an AgentFS filesystem mounted.
-    ///
-    /// Mounts the specified AgentFS to a temporary directory, runs the command
-    /// with that directory as the working directory, then automatically unmounts.
-    /// This is useful for running tools that need filesystem access without
-    /// a persistent mount.
+    /// Join an existing local FUSE mount by agent ID or database path.
+    #[cfg(target_os = "linux")]
+    Join {
+        /// Unique display name (defaults to the command basename)
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(add = ArgValueCompleter::new(id_or_path_completer))]
+        id_or_path: String,
+        command: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// List registered commands on a local FUSE mount.
+    #[cfg(target_os = "linux")]
+    Agents {
+        #[arg(add = ArgValueCompleter::new(id_or_path_completer))]
+        id_or_path: String,
+        #[arg(long, default_value = "table", value_parser = ["table", "json"])]
+        format: String,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    WorkspaceService,
+    /// Execute a command on a temporary mount. On Linux FUSE, use join for
+    /// additional commands. The last member releases the managed mount.
     #[cfg(unix)]
     Exec {
         /// Agent ID or database path

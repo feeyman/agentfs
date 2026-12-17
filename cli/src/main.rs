@@ -131,6 +131,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(target_os = "linux")]
+        Command::WorkspaceService => {
+            if cmd::workspace::service().is_err() {
+                std::process::exit(1);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Command::Join {
+            id_or_path,
+            name,
+            command,
+            args,
+        } => {
+            cmd::workspace::launch(id_or_path, name, command, args, false);
+        }
+        #[cfg(target_os = "linux")]
+        Command::Agents { id_or_path, format } => {
+            if let Err(e) = cmd::workspace::agents(&id_or_path, &format) {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
+        }
         #[cfg(unix)]
         Command::Exec {
             id_or_path,
@@ -141,6 +163,13 @@ fn main() {
             cipher,
         } => {
             let encryption = parse_encryption(key, cipher);
+            #[cfg(target_os = "linux")]
+            if matches!(backend, cmd::MountBackend::Fuse)
+                && encryption.is_none()
+                && id_or_path != ":memory:"
+            {
+                cmd::workspace::launch(id_or_path, None, command, args, true);
+            }
             let rt = get_runtime();
             if let Err(e) = rt.block_on(cmd::exec::handle_exec_command(
                 id_or_path, command, args, backend, encryption,

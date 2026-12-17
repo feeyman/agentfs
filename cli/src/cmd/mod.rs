@@ -29,3 +29,6 @@ pub mod exec;
 
 pub use mount::{mount, MountArgs, MountBackend};
 pub use run::handle_run_command;
+
+#[cfg(target_os = "linux")]
+pub mod workspace;
