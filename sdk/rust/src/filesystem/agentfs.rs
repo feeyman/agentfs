@@ -398,7 +398,8 @@ impl AgentFSFile {
         let mut select = None;
         let mut insert_stmt = conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO fs_data (ino, chunk_index, data) VALUES (?, ?, ?)",
+                "INSERT INTO fs_data (ino, chunk_index, data) VALUES (?, ?, ?)
+                 ON CONFLICT(ino, chunk_index) DO UPDATE SET data=excluded.data",
             )
             .await?;
         while written < data.len() {

@@ -53,6 +53,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Seek, Write},
 };
+use unicode_width::UnicodeWidthStr;
 
 fn time(value: &str) -> Result<DateTime<Utc>> {
     for (suffix, unit) in [("s", 1), ("m", 60), ("h", 3600), ("d", 86400)] {
@@ -570,37 +571,30 @@ pub fn events(opts: EventArgs) -> Result<()> {
         } else {
             if first {
                 println!("Workspace {id}\nSession {sid}  {status}");
-                println!(
-                    "{}",
-                    if opts.stat {
-                        "AGENT  SUCCESS  FAILED  PATHS  WRITTEN_BYTES  AGENT_ID"
-                    } else {
-                        "TIME  SEQ  AGENT  OP  PATH  BYTES  RESULT"
-                    }
-                );
             }
+            let mut table_rows = Vec::new();
             for row in items {
                 let name = row["name"].as_str().unwrap_or("unknown");
                 if opts.stat {
-                    println!(
-                        "{name}  {}  {}  {}  {}  {}",
-                        row["success"],
-                        row["failed"],
-                        row["paths"],
-                        row["written_bytes"],
-                        row["agent_id"]
-                    );
+                    table_rows.push(vec![
+                        name.chars().flat_map(|c| c.escape_debug()).collect(),
+                        value_text(&row["success"]),
+                        value_text(&row["failed"]),
+                        value_text(&row["paths"]),
+                        value_text(&row["written_bytes"]),
+                        value_text(&row["agent_id"]),
+                    ]);
                 } else {
                     let path = row["path"].as_str().unwrap_or("?");
                     let to = row["new_path"]
                         .as_str()
                         .map(|p| format!(" -> {p}"))
                         .unwrap_or_default();
-                    println!(
-                        "{}  {}  {name}  {}  {}  {}  {}",
-                        row["time"].as_str().unwrap_or("?"),
-                        row["seq"],
-                        row["op"].as_str().unwrap_or("?"),
+                    table_rows.push(vec![
+                        row["time"].as_str().unwrap_or("?").to_owned(),
+                        row["seq"].to_string(),
+                        name.chars().flat_map(|c| c.escape_debug()).collect(),
+                        row["op"].as_str().unwrap_or("?").to_owned(),
                         format!("{path}{to}")
                             .chars()
                             .flat_map(|c| c.escape_debug())
@@ -610,26 +604,51 @@ pub fn events(opts: EventArgs) -> Result<()> {
                             .map(|n| n.to_string())
                             .unwrap_or("-".into()),
                         if row["result"] == "ok" {
-                            "OK".into()
+                            "OK".to_owned()
                         } else {
                             format!("errno {}", row["errno"])
-                        }
-                    );
+                        },
+                    ]);
                 }
+            }
+            if opts.stat {
+                render_table(
+                    &[
+                        "AGENT",
+                        "SUCCESS",
+                        "FAILED",
+                        "PATHS",
+                        "WRITTEN_BYTES",
+                        "AGENT_ID",
+                    ],
+                    &table_rows,
+                    &[1, 2, 3, 4],
+                );
+            } else if first || !table_rows.is_empty() {
+                render_table(
+                    &["TIME", "SEQ", "AGENT", "OP", "PATH", "BYTES", "RESULT"],
+                    &table_rows,
+                    &[1, 5],
+                );
             }
             if opts.stat {
                 println!(
                     "Recorded successful FUSE writes matching filters ({})",
                     mode.as_str().unwrap_or("mode unavailable")
                 );
-                println!("GROUP  REQUESTS  BYTES");
-                for (name, count) in [
+                let groups = [
                     ("attributed", &attribution.attributed),
                     ("unknown/writeback", &attribution.writeback),
                     ("unknown/other", &attribution.other_unknown),
-                ] {
-                    println!("{name}  {}  {}", count.requests, count.bytes);
-                }
+                ]
+                .map(|(name, count)| {
+                    vec![
+                        name.to_owned(),
+                        count.requests.to_string(),
+                        count.bytes.to_string(),
+                    ]
+                });
+                render_table(&["GROUP", "REQUESTS", "BYTES"], &groups, &[1, 2]);
                 if let Some(percent) = attribution.percent() {
                     println!("Attributed bytes: {percent:.2}%");
                 } else {
@@ -666,6 +685,47 @@ pub fn events(opts: EventArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => "-".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn render_table(headers: &[&str], rows: &[Vec<String>], right: &[usize]) {
+    let mut widths = headers
+        .iter()
+        .map(|cell| UnicodeWidthStr::width(*cell))
+        .collect::<Vec<_>>();
+    for row in rows {
+        for (index, value) in row.iter().enumerate().take(widths.len()) {
+            widths[index] = widths[index].max(UnicodeWidthStr::width(value.as_str()));
+        }
+    }
+    let render = |row: &[&str]| {
+        row.iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                let width = widths[index];
+                let cell_width = UnicodeWidthStr::width(*cell);
+                let padding = width.saturating_sub(cell_width);
+                if right.contains(&index) {
+                    format!("{}{}", " ".repeat(padding), cell)
+                } else {
+                    format!("{}{}", cell, " ".repeat(padding))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    println!("{}", render(headers));
+    for row in rows {
+        let cells = row.iter().map(String::as_str).collect::<Vec<_>>();
+        println!("{}", render(&cells));
+    }
 }
 
 #[cfg(test)]

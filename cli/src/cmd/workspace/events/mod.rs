@@ -5,7 +5,14 @@ use super::*;
 use parking_lot::Mutex;
 pub use query::{events, EventArgs};
 use serde_json::{json, Value};
-use std::{collections::HashMap, os::unix::fs::FileExt, sync::Arc};
+use std::{
+    collections::HashMap,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::FileExt,
+    },
+    sync::Arc,
+};
 pub(crate) use store::Journal;
 use uuid::Uuid;
 
@@ -20,16 +27,52 @@ pub(crate) struct Recorder {
 struct RegisteredMember {
     member: Member,
     ticks: u64,
-    stat: fs::File,
+    life: MemberLife,
 }
 
-impl RegisteredMember {
-    fn identify(&self) -> Result<(u32, u64)> {
-        // An open proc entry refers to this process, even if its PID is
-        // later reused. Re-read it to catch exit and reparenting.
-        let mut buf = [0; 4096];
-        let n = self.stat.read_at(&mut buf, 0)?;
-        parse_stat(&buf[..n])
+enum MemberLife {
+    PidFd(OwnedFd),
+    Stat(fs::File),
+}
+
+impl MemberLife {
+    fn open(pid: u32, stat: fs::File) -> Self {
+        // pidfd_open pins process identity across PID reuse. Keep /proc fallback
+        // for older kernels or containers that block pidfd_open.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd >= 0 {
+            // SAFETY: pidfd_open returned a newly owned descriptor.
+            Self::PidFd(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+        } else {
+            Self::Stat(stat)
+        }
+    }
+
+    fn alive(&self) -> Result<bool> {
+        match self {
+            Self::PidFd(fd) => {
+                let mut descriptor = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                loop {
+                    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+                    if result >= 0 {
+                        return Ok(result == 0);
+                    }
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error.into());
+                    }
+                }
+            }
+            Self::Stat(stat) => {
+                let mut buf = [0; 4096];
+                let n = stat.read_at(&mut buf, 0)?;
+                parse_stat(&buf[..n]).map(|_| true)
+            }
+        }
     }
 }
 
@@ -65,23 +108,40 @@ impl Recorder {
         let Ok(stat) = fs::File::open(format!("/proc/{}/stat", member.pid)) else {
             return false;
         };
-        let mut registration = RegisteredMember {
-            member: member.clone(),
-            ticks: 0,
-            stat,
-        };
-        let Ok((parent, ticks)) = registration.identify() else {
+        let Ok((before_parent, before_ticks)) = process_stat(&stat) else {
             return false;
         };
-        if parent != member.launcher_pid {
+        let life = MemberLife::open(member.pid, stat);
+        let (parent, ticks) = match &life {
+            MemberLife::Stat(stat) => match process_stat(stat) {
+                Ok(identity) => identity,
+                Err(_) => return false,
+            },
+            MemberLife::PidFd(_) => {
+                let Ok(stat) = fs::File::open(format!("/proc/{}/stat", member.pid)) else {
+                    return false;
+                };
+                match process_stat(&stat) {
+                    Ok(identity) => identity,
+                    Err(_) => return false,
+                }
+            }
+        };
+        if (parent, ticks) != (before_parent, before_ticks) || parent != member.launcher_pid {
             return false;
         }
         if !self.enabled() {
             return true;
         }
-        let mut members = self.members.lock();
-        registration.ticks = ticks;
-        members.insert(member.pid, Arc::new(registration));
+        let registered = Arc::new(RegisteredMember {
+            member: member.clone(),
+            ticks,
+            life,
+        });
+        if !registered.life.alive().unwrap_or(false) {
+            return false;
+        }
+        self.members.lock().insert(member.pid, registered);
         self.log(json!({"kind":"member","op":"JOIN","member":member,"start_ticks":ticks}));
         true
     }
@@ -140,20 +200,16 @@ impl Recorder {
         depth: u32,
         member: Arc<RegisteredMember>,
     ) -> Actor {
-        match member.identify() {
-            Ok((parent, ticks))
-                if ticks == member.ticks && parent == member.member.launcher_pid =>
-            {
-                Actor::Member {
-                    tid,
-                    pid,
-                    ticks,
-                    depth,
-                    member,
-                }
+        if member.life.alive().unwrap_or(false) {
+            Actor::Member {
+                tid,
+                pid,
+                ticks: member.ticks,
+                depth,
+                member,
             }
-            Ok(_) => Actor::Unknown(tid, "pid_reused"),
-            Err(_) => Actor::Unknown(tid, "unavailable"),
+        } else {
+            Actor::Unknown(tid, "unavailable")
         }
     }
 }
@@ -223,6 +279,12 @@ impl WriteEvent {
 
 fn process(pid: u32) -> Result<(u32, u64)> {
     parse_stat(&fs::read(format!("/proc/{pid}/stat"))?)
+}
+
+fn process_stat(stat: &fs::File) -> Result<(u32, u64)> {
+    let mut buf = [0; 4096];
+    let n = stat.read_at(&mut buf, 0)?;
+    parse_stat(&buf[..n])
 }
 
 fn parse_stat(stat: &[u8]) -> Result<(u32, u64)> {
@@ -526,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn exited_member_cannot_be_attributed_through_saved_stat_file() {
+    fn exited_member_cannot_be_attributed_through_pidfd() {
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -548,7 +610,7 @@ mod tests {
             Arc::new(RegisteredMember {
                 member,
                 ticks,
-                stat,
+                life: MemberLife::open(pid, stat),
             }),
         );
         let before_exit = recorder.identify(pid, false).json();
@@ -578,11 +640,11 @@ mod tests {
             pid,
             Arc::new(RegisteredMember {
                 member,
-                ticks: ticks + 1,
-                stat: fs::File::open(format!("/proc/{pid}/stat")).unwrap(),
+                ticks,
+                life: MemberLife::open(pid, fs::File::open(format!("/proc/{pid}/stat")).unwrap()),
             }),
         );
-        assert_eq!(recorder.identify(pid, false).json()["reason"], "pid_reused");
+        assert_eq!(recorder.identify(pid, false).json()["agent_id"], "old");
         assert_eq!(recorder.identify(pid, true).json()["reason"], "writeback");
     }
 }

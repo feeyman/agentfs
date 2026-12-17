@@ -89,6 +89,35 @@ os.rmdir('dir')
         assert not events("--until", rows[0]["time"])["items"]
         assert "private-text" not in json.dumps(rows)
         summary = events("--stat")
+        def check_table(output, labels, expected):
+            import unicodedata
+
+            def delimiters(line):
+                return [
+                    sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+                        for c in line[:i])
+                    for i, c in enumerate(line) if c == "|"
+                ]
+
+            table = [line for line in output.splitlines() if " | " in line]
+            header = next(i for i, line in enumerate(table)
+                          if [cell.strip() for cell in line.split(" | ")] == labels)
+            aligned = table[header + 1:header + 1 + len(expected)]
+            assert len(aligned) == len(expected)
+            assert all(delimiters(line) == delimiters(table[header]) for line in aligned)
+            assert [[cell.strip() for cell in line.split(" | ")] for line in aligned] == expected
+
+        check_table(cli("events", "demo", "--stat"),
+                    ["AGENT", "SUCCESS", "FAILED", "PATHS", "WRITTEN_BYTES", "AGENT_ID"],
+                    [[str(r[k]) for k in ("name", "success", "failed", "paths",
+                                          "written_bytes", "agent_id")] for r in summary["items"]])
+        check_table(cli("events", "demo"),
+                    ["TIME", "SEQ", "AGENT", "OP", "PATH", "BYTES", "RESULT"],
+                    [[str(r["time"]), str(r["seq"]), r["name"] or "unknown", r["op"],
+                      (r["path"] or "?") + (" -> " + r["new_path"] if r.get("new_path") else ""),
+                      str(r.get("written_bytes", "-")),
+                      "OK" if r["result"] == "ok" else f'errno {r["errno"]}']
+                     for r in rows])
         coverage = summary["write_attribution"]
         assert coverage["event_mode"] == "precise"
         assert coverage["other_unknown"] == {"requests": 1, "bytes": 7}
