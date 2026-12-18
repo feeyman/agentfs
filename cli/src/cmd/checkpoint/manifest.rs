@@ -96,13 +96,23 @@ pub(super) struct Manifest {
     pub name: String,
     pub created_at: String,
     pub workspace_id: String,
+    // Absent on dev.1 checkpoints.
+    #[serde(default)]
+    pub source_db: Option<PathBuf>,
     pub base: Base,
     pub delta: Delta,
     events: Value,
 }
 
 impl Manifest {
-    pub fn new(id: &str, name: &str, base: Base, bytes: u64, sha256: String) -> Self {
+    pub fn new(
+        id: &str,
+        source: &Path,
+        name: &str,
+        base: Base,
+        bytes: u64,
+        sha256: String,
+    ) -> Self {
         Self {
             format_version: VERSION,
             agentfs_version: env!("AGENTFS_VERSION").into(),
@@ -110,6 +120,7 @@ impl Manifest {
             name: name.into(),
             created_at: chrono::Utc::now().to_rfc3339(),
             workspace_id: id.into(),
+            source_db: Some(source.to_owned()),
             base,
             delta: Delta {
                 path: DB.into(),
@@ -194,7 +205,10 @@ pub(super) fn load(dir: &Path) -> Result<Manifest> {
     valid_name(&m.name)?;
     Uuid::parse_str(&m.id)?;
     ensure!(
-        m.delta.path == DB
+        m.workspace_id.len() == 64
+            && m.workspace_id.bytes().all(|b| b.is_ascii_hexdigit())
+            && m.source_db.as_ref().is_none_or(|p| p.is_absolute())
+            && m.delta.path == DB
             && m.delta.method == METHOD
             && m.delta.integrity == "ok"
             && m.base.algorithm == ALGORITHM

@@ -2,6 +2,7 @@
 //! self-contained delta database, bound to the content of its host BASE.
 mod database;
 mod manifest;
+mod restore;
 use super::workspace::{self, events};
 use anyhow::{bail, ensure, Context, Result};
 use manifest::{Base, Manifest};
@@ -35,10 +36,52 @@ pub enum Command {
         quick: bool,
     },
     /// Check the manifest, database and BASE. Omit NAME to supply a checkpoint directory.
-    Verify {
-        db_or_directory: String,
-        name: Option<String>,
+    Verify(Input),
+    /// Restore to a new local DB without replacing the source or an existing file.
+    Restore {
+        #[command(flatten)]
+        input: Input,
+        /// New DB path in an existing directory outside BASE and the checkpoint.
+        #[arg(long)]
+        output: PathBuf,
     },
+    /// Print the restored workspace's origin as JSON.
+    Origin { db: String },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Input {
+    /// Agent ID or DB path with NAME, or a checkpoint directory alone.
+    db_or_directory: String,
+    name: Option<String>,
+}
+
+impl Input {
+    fn load(self) -> Result<(PathBuf, Manifest)> {
+        let (dir, expected) = match self.name {
+            Some(name) => {
+                valid_name(&name)?;
+                let (_, id, root) = locate(&self.db_or_directory)?;
+                (root.join(&name), Some((id, name)))
+            }
+            None => (PathBuf::from(self.db_or_directory), None),
+        };
+        ensure!(
+            !dir.canonicalize()?
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(b".pending-")),
+            "Unpublished checkpoint directory"
+        );
+        let meta = manifest::load(&dir)?;
+        if let Some((id, name)) = expected {
+            ensure!(
+                meta.workspace_id == id && meta.name == name,
+                "Checkpoint identity mismatch"
+            );
+        }
+        meta.check_delta(&dir, true)?;
+        Ok((dir, meta))
+    }
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -188,7 +231,7 @@ async fn create(db: &str, name: &str) -> Result<()> {
     );
     file.sync_all()?;
     drop(file);
-    let meta = Manifest::new(&id, name, base, bytes, manifest::digest(&frozen)?);
+    let meta = Manifest::new(&id, &path, name, base, bytes, manifest::digest(&frozen)?);
     meta.save(stage.path())?;
     drop(scratch);
     let meta = manifest::load(stage.path())?;
@@ -212,14 +255,28 @@ async fn create(db: &str, name: &str) -> Result<()> {
 async fn verify_database(dir: &Path, meta: &Manifest) -> Result<()> {
     let tmp = temp_dir().tempdir()?;
     space(tmp.path(), meta.delta.bytes)?;
-    let path = tmp.path().join(DB);
-    fs::copy(dir.join(DB), &path)?;
+    copy_verified(dir, meta, &tmp.path().join(DB)).await
+}
+
+async fn copy_verified(dir: &Path, meta: &Manifest, path: &Path) -> Result<()> {
+    let mut source = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(DB))?;
+    ensure!(source.metadata()?.is_file(), "Expected regular delta file");
+    let mut dest = new_file(path)?;
     ensure!(
-        manifest::digest(&path)? == meta.delta.sha256,
+        io::copy(&mut source, &mut dest).context("Could not copy checkpoint delta")?
+            == meta.delta.bytes,
+        "Delta length mismatch"
+    );
+    drop(dest);
+    ensure!(
+        manifest::digest(path)? == meta.delta.sha256,
         "Delta SHA-256 mismatch"
     );
     ensure!(
-        database::inspect(&path, None).await? == meta.base.path,
+        database::inspect(path, None).await? == meta.base.path,
         "Overlay BASE path mismatch"
     );
     Ok(())
@@ -281,25 +338,10 @@ pub async fn run(command: Command) -> Result<()> {
     match command {
         Command::Create { db, name } => create(&db, &name).await,
         Command::List { db, format, quick } => list(&db, &format, quick),
-        Command::Verify {
-            db_or_directory: input,
-            name,
-        } => {
-            let (dir, expected) = if let Some(name) = name {
-                valid_name(&name)?;
-                let (_, id, root) = locate(&input)?;
-                (root.join(&name), Some((id, name)))
-            } else {
-                (PathBuf::from(input), None)
-            };
-            let meta = manifest::load(&dir)?;
-            if let Some((id, name)) = expected {
-                ensure!(
-                    meta.workspace_id == id && meta.name == name,
-                    "Checkpoint identity mismatch"
-                );
-            }
-            meta.check_delta(&dir, true)?;
+        Command::Restore { input, output } => restore::restore(input, &output).await,
+        Command::Origin { db } => restore::origin(&db),
+        Command::Verify(input) => {
+            let (dir, meta) = input.load()?;
             verify_database(&dir, &meta).await?;
             meta.check_base()?;
             println!("Verified {} {}", meta.name, meta.id);

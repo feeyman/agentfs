@@ -90,7 +90,7 @@ with open("data", "wb", buffering=0) as f:
     verify(point)
     assert source_bytes() == original
     copy = root / "copy.db"
-    shutil.copyfile(delta, copy)
+    restore(copy, db, "before")
     assert cli("fs", copy, "cat", "/data") == b"".join(i.to_bytes(4, "little") for i in range(500))
     cli("exec", copy, "test", "!", "-e", "removed")
     print("PASS multi-generation WAL, independent DB, whiteout, events, aliases, locks")
@@ -106,27 +106,172 @@ with open("data", "wb", buffering=0) as f:
         else:
             (base / "new").touch()
         verify(point, error="BASE changed")
+        restore(root / "rejected.db", point, error="BASE changed")
+        assert not (root / "rejected.db").exists()
         reset_base()
     verify(point)
     manifest.write_text(json.dumps(dict(meta, format_version=99)))
     assert listing()[0]["status"] == "incompatible"
     verify(point, error="Unsupported checkpoint")
+    restore(root / "rejected.db", point, error="Unsupported checkpoint")
+    assert not (root / "rejected.db").exists()
     manifest.write_bytes(raw + b" ")
     assert listing()[0]["status"] == "damaged"
     verify(point, error="Manifest SHA-256")
+    restore(root / "rejected.db", point, error="Manifest SHA-256")
+    assert not (root / "rejected.db").exists()
     manifest.write_bytes(raw)
     data = delta.read_bytes()
     delta.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     assert listing()[0]["status"] == "damaged"
     verify(point, error="Delta SHA-256")
+    restore(root / "rejected.db", point, error="Delta SHA-256")
+    assert not (root / "rejected.db").exists()
     delta.write_bytes(data)
     (point.parent / ".pending-orphan").mkdir()
     assert len(listing()) == 2
+    restore(root / "rejected.db", point.parent / ".pending-orphan", error="Unpublished")
     db.rename(root / "hidden.db")
     verify(point)
     (root / "hidden.db").rename(db)
     print("PASS BASE drift, corrupt delta/manifest, versions, missing source, hidden staging")
 
+
+def restore(output, *args, **kwargs):
+    return cli("checkpoint", "restore", *args, "--output", output, **kwargs)
+
+
+def recover():
+    pending = set(root.glob(".pending-*"))
+    point = Path(listing()[0]["path"])
+    meta = json.loads((point / "manifest.json").read_bytes())
+    checked = {p.name: p.read_bytes() for p in point.iterdir()}
+    source = source_bytes()
+    out = root / "restored.db"
+    for suffix in ("", "-wal", "-journal", "-info", "-shm", "-mvlog"):
+        conflict = Path(str(out) + suffix)
+        conflict.write_bytes(b"untouched")
+        restore(out, db, "before", error="already exists")
+        assert conflict.read_bytes() == b"untouched"
+        conflict.unlink()
+        conflict.symlink_to(root / "missing")
+        restore(out, point, error="already exists")
+        assert conflict.is_symlink() and not (root / "missing").exists()
+        conflict.unlink()
+    os.link(db, out)
+    restore(out, point, error="already exists")
+    out.unlink()
+    alias = root / "symdir"
+    alias.symlink_to(root)
+    restore(alias / "restored.db", point, error="without symlinks")
+    restore(db, point, error="overlaps")
+    restore(wal, point, error="reserved")
+    restore(root / "alias.db", point, error="already exists")
+    restore(base / "illegal.db", point, error="outside BASE")
+    restore(point / "illegal.db", point, error="outside BASE")
+    restore(point.parent / "initial" / "illegal.db", point, error="outside BASE")
+    assert not out.exists() and source_bytes() == source
+
+    # Edit the source after capture. A recovered DB must be independent of it.
+    cli("exec", db, "sh", "-ec", "rm data; echo wrong > mistake")
+    damaged = source_bytes()
+    restore("./restored.db", "demo", "before")
+    assert out.stat().st_mode & 0o777 == 0o600
+    assert out.read_bytes() == checked["delta.db"] and not Path(str(out) + "-wal").exists()
+    origin = json.loads(cli("checkpoint", "origin", out))
+    assert origin["source_workspace_id"] == meta["workspace_id"]
+    assert origin["workspace_id"] != meta["workspace_id"]
+    assert origin["checkpoint_id"] == meta["id"] and origin["checkpoint_name"] == "before"
+    assert origin["delta_sha256"] == meta["delta"]["sha256"]
+    assert not json.loads(cli("checkpoint", "list", out, "--format", "json"))
+    cli("diff", "--stat", out)
+    cli("exec", out, "sh", "-ec", "test ! -e removed; test ! -e mistake; echo new > fork")
+    assert cli("fs", out, "cat", "/data") == b"".join(i.to_bytes(4, "little") for i in range(500))
+    assert json.loads(cli("checkpoint", "origin", out)) == origin
+    assert source_bytes() == damaged
+    cli("exec", db, "sh", "-ec", "test ! -e data; test ! -e fork; grep -qx wrong mistake")
+    cli("checkpoint", "origin", db, error="No readable checkpoint origin")
+
+    # The source pair is completely absent, and its original path stays reserved.
+    hidden = root / "hidden"
+    db.parent.rename(hidden)
+    try:
+        restore(db, point, error="Output parent")
+        db.parent.mkdir()
+        restore(db, point, error="overlaps")
+        db.parent.rmdir()
+        other = root / "另一个工作区.db"
+        restore(other, point)
+        assert other.read_bytes() == checked["delta.db"]
+        other_origin = json.loads(cli("checkpoint", "origin", other))
+        assert other_origin["checkpoint_id"] == origin["checkpoint_id"]
+        assert other_origin["workspace_id"] != origin["workspace_id"]
+    finally:
+        hidden.rename(db.parent)
+    assert checked == {p.name: p.read_bytes() for p in point.iterdir()}
+    assert set(root.glob(".pending-*")) == pending
+    print("PASS restore by name and directory, provenance, isolated edits, aliases and sidecars")
+
+
+def restore_races():
+    pending = set(root.glob(".pending-*"))
+    # Competing attempts must publish exactly one verified DB.
+    point = Path(listing()[0]["path"])
+    dest = root / "race.db"
+    args = [exe, "checkpoint", "restore", point, "--output", dest]
+    with sp.Popen(args, env=env, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+        second = sp.run(args, env=env, capture_output=True, timeout=20)
+        _, err = p.communicate(timeout=20)
+        assert sorted([p.returncode, second.returncode]) == [0, 1], (err, second)
+        assert b"already exists" in err + second.stderr or b"without replacement" in err + second.stderr
+    assert dest.read_bytes() == (point / "delta.db").read_bytes()
+    assert set(root.glob(".pending-*")) == pending
+    print("PASS concurrent restore to a single destination")
+
+
+def restore_failures():
+    point = Path(listing()[0]["path"])
+    original = source_bytes()
+    pending = set(root.glob(".pending-*"))
+    # No xattr or DB should survive a failed metadata write or disk flush.
+    if not shutil.which("strace") or sp.run(
+        ["strace", "-e", "inject=fsync:error=ENOSPC", "true"], capture_output=True
+    ).returncode:
+        print("SKIP filesystem fault injection (strace unavailable)")
+        return
+    for syscall, err, message in [
+        ("fsetxattr", "EOPNOTSUPP", b"Cannot save origin"),
+        ("fsync", "ENOSPC", b"Could not sync staged restore"),
+    ]:
+        output = root / "failed.db"
+        p = sp.run(["strace", "-e", "trace=" + syscall, "-e", f"inject={syscall}:error={err}",
+                    exe, "checkpoint", "restore", point, "--output", output],
+                   env=env, cwd=root, capture_output=True, timeout=30)
+        assert p.returncode == 1 and message in p.stderr and b"INJECTED" in p.stderr, p
+        assert not output.exists() and source_bytes() == original
+        assert set(root.glob(".pending-*")) == pending
+    print("PASS origin write failure and ENOSPC at staged DB sync")
+
+
+def cramped_filesystem():
+    # Never consume the host's available disk. Restrict this mount to a
+    # disposable child namespace and skip it where unshare is unavailable.
+    if not shutil.which("unshare") or sp.run(["unshare", "-m", "true"], capture_output=True).returncode:
+        print("SKIP isolated tmpfs (mount namespace unavailable)")
+        return
+    point = Path(listing()[0]["path"])
+    source = source_bytes()
+    target = root / "limited"
+    target.mkdir()
+    sp.run(["unshare", "--mount", "--propagation", "private", "sh", "-ec", """
+        mount -t tmpfs -o size=64k,mode=700 tmpfs "$1"
+        if msg=$("$2" checkpoint restore "$3" --output "$1/out.db" 2>&1); then exit 1; fi
+        echo "$msg" | grep -F "Insufficient space"
+        test -z "$(ls -A "$1")"
+        umount "$1"
+    """, "check-space", target, exe, point], env=env, check=True, timeout=20)
+    assert source_bytes() == source
+    print("PASS low-space refusal on isolated 64 KiB tmpfs")
 
 
 def faults():
@@ -228,7 +373,7 @@ def crash():
     create("reopened")
     point = next(Path(x["path"]) for x in listing() if x["name"] == "reopened")
     copy = root / "stream.db"
-    shutil.copyfile(point / "delta.db", copy)
+    restore(copy, point)
     actual = cli("fs", copy, "cat", "/stream")
     assert actual.startswith(b"".join(ack)) and len(actual) in (len(ack)*4096, (len(ack)+1)*4096)
     print("PASS interrupted writer, stale claim refused, recovered blocks", len(ack))
@@ -257,4 +402,8 @@ if __name__ == "__main__":
         wal = Path(str(db) + "-wal")
         lifecycle()
         faults()
+        recover()
+        restore_races()
+        restore_failures()
+        cramped_filesystem()
         crash()
