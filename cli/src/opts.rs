@@ -265,6 +265,9 @@ pub enum Command {
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
     Checkpoint(crate::cmd::checkpoint::Command),
+    /// Report possible cross-member overwrites from recorded overlay events.
+    #[cfg(target_os = "linux")]
+    Conflicts(crate::cmd::workspace::events::ConflictArgs),
     /// Query file activity on a shared Linux overlay mount.
     #[cfg(target_os = "linux")]
     Events(crate::cmd::workspace::events::EventArgs),

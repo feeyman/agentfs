@@ -154,6 +154,13 @@ fn main() {
             }
         }
         #[cfg(target_os = "linux")]
+        Command::Conflicts(options) => {
+            if let Err(e) = cmd::workspace::events::conflicts(options) {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(target_os = "linux")]
         Command::Events(options) => {
             if let Err(e) = cmd::workspace::events::events(options) {
                 eprintln!("Error: {e:#}");

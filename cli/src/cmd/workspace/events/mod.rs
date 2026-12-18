@@ -4,7 +4,7 @@ mod store;
 use super::*;
 use parking_lot::Mutex;
 pub(crate) use query::{checkpoint_position, PathAgents};
-pub use query::{events, EventArgs};
+pub use query::{conflicts, events, ConflictArgs, EventArgs};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,

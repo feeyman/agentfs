@@ -1,4 +1,6 @@
+mod conflicts;
 use super::*;
+pub use conflicts::{conflicts, ConflictArgs};
 #[derive(Debug, clap::Args)]
 pub struct EventArgs {
     /// Agent ID or overlay database path
@@ -254,7 +256,7 @@ impl Reader {
         dir: &Path,
         active: bool,
         gaps: &mut Vec<Value>,
-        mut accept: impl FnMut(Value),
+        mut accept: impl FnMut(Value, usize),
     ) -> Result<()> {
         let mut segments = vec![];
         for entry in fs::read_dir(dir)? {
@@ -300,7 +302,7 @@ impl Reader {
                     ));
                 }
                 self.last = seq;
-                accept(row);
+                accept(row, gaps.len());
             }
         }
         Ok(())
@@ -342,7 +344,7 @@ impl PathAgents {
         let mut gaps = Vec::new();
         let mut missing = info["failed"] == true || info["lost"].as_u64().unwrap_or(0) > 0;
         let names = &mut self.names;
-        self.reader.scan(dir, true, &mut gaps, |row| {
+        self.reader.scan(dir, true, &mut gaps, |row, _| {
             if row["session_id"] != sid || row["workspace_id"] != workspace {
                 missing = true;
                 return;
@@ -474,9 +476,19 @@ pub(crate) fn checkpoint_position(id: &str) -> Result<Value> {
         "persisted": end["persisted"], "lost": end["lost"]}))
 }
 
-pub fn events(opts: EventArgs) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let (id, active, work) = if let Some(db) = &opts.db {
+struct History {
+    id: String,
+    active: Option<(String, Value)>,
+    work: PathBuf,
+    sessions: Vec<Value>,
+}
+
+fn history(
+    db: Option<&str>,
+    workspace_id: Option<String>,
+    allow_disabled: bool,
+) -> Result<History> {
+    let (id, active, work) = if let Some(db) = db {
         let (path, identity) = client::resolve(db)?;
         let active = live(identity)?;
         let id = store::workspace(&path)?;
@@ -487,13 +499,13 @@ pub fn events(opts: EventArgs) -> Result<()> {
                     .parent()
                     .context("Invalid event directory")?
                     .to_owned();
-            } else if !opts.sessions && opts.session.is_none() {
+            } else if !allow_disabled {
                 bail!("Event recording disabled or unavailable for this mount");
             }
         }
         (id, active, work)
     } else {
-        let id = opts.workspace_id.clone().context("Missing workspace ID")?;
+        let id = workspace_id.context("Missing workspace ID")?;
         ensure!(
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "Invalid workspace ID"
@@ -502,13 +514,119 @@ pub fn events(opts: EventArgs) -> Result<()> {
         (id, None, work)
     };
     let sessions = recorded_sessions(&work, &id, active.as_ref())?;
+    Ok(History {
+        id,
+        active,
+        work,
+        sessions,
+    })
+}
+
+struct Selection {
+    sid: String,
+    mode: Value,
+    dir: PathBuf,
+    live_info: Option<Value>,
+}
+
+impl History {
+    fn select(&self, requested: Option<String>, watch: bool) -> Result<Selection> {
+        let History {
+            sessions,
+            active,
+            work,
+            ..
+        } = self;
+        let sid = requested
+            .or_else(|| active.as_ref().map(|a| a.0.clone()))
+            .or_else(|| {
+                sessions
+                    .last()?
+                    .get("session_id")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .context("No recorded sessions")?;
+        let meta = sessions
+            .iter()
+            .find(|s| s["session_id"] == sid)
+            .context("Session not found in this workspace")?;
+        let mode = meta["event_mode"].clone();
+        let dir = work.join(&sid);
+        let current = active.as_ref().filter(|a| a.0 == sid);
+        ensure!(
+            !watch || current.is_some(),
+            "No active session to follow. Retry without --watch"
+        );
+        Ok(Selection {
+            sid,
+            mode,
+            dir,
+            live_info: current.map(|a| a.1.clone()),
+        })
+    }
+}
+
+fn refresh(db: &str, sid: &str, dir: &Path) -> Result<Option<Value>> {
+    std::thread::sleep(Duration::from_millis(250));
+    if dir.join("end.json").exists() {
+        return Ok(None);
+    }
+    let identity = client::resolve(db)?.1;
+    match live(identity) {
+        Ok(info) => Ok(info.filter(|a| a.0 == sid).map(|a| a.1)),
+        Err(_) if wait_for_end(dir) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn finish_scan(
+    reader: &Reader,
+    end: Option<&Value>,
+    running: bool,
+    live_info: Option<&Value>,
+    gaps: &mut Vec<Value>,
+) {
+    if let Some(end) = end {
+        let last = end["last_seq"].as_u64().unwrap_or_default();
+        if last > reader.last {
+            gaps.push(gap(
+                reader.last + 1,
+                last,
+                if reader.last == 0 {
+                    "expired"
+                } else {
+                    "missing_tail"
+                },
+            ));
+        }
+    } else if !running {
+        gaps.push(json!({"reason":"unclean_shutdown","first_seq":reader.last+1}));
+    }
+    if let Some(info) = live_info {
+        if info["failed"] == true || info["lost"].as_u64().unwrap_or_default() > 0 {
+            let warning = json!({"reason":"writer_degraded","lost_count":info["lost"]});
+            if gaps.last() != Some(&warning) {
+                gaps.push(warning);
+            }
+        }
+    }
+}
+
+pub fn events(opts: EventArgs) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let history = history(
+        opts.db.as_deref(),
+        opts.workspace_id.clone(),
+        opts.sessions || opts.session.is_some(),
+    )?;
     let json = opts.format == "json";
     if opts.sessions {
         if json {
-            println!("{}", serde_json::to_string(&sessions)?);
+            println!("{}", serde_json::to_string(&history.sessions)?);
         } else {
             println!("SESSION  STARTED  ENDED  FIRST_SEQ  STATUS");
-            for s in sessions {
+            for s in history.sessions {
                 println!(
                     "{}  {}  {}  {}  {}",
                     s["session_id"].as_str().unwrap_or("?"),
@@ -521,33 +639,13 @@ pub fn events(opts: EventArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let sid = opts
-        .session
-        .clone()
-        .or_else(|| active.as_ref().map(|a| a.0.clone()))
-        .or_else(|| {
-            sessions
-                .last()?
-                .get("session_id")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .context("No recorded sessions")?;
-    ensure!(
-        sessions.iter().any(|s| s["session_id"] == sid),
-        "Session not found in this workspace"
-    );
-    let mode = sessions
-        .iter()
-        .find(|s| s["session_id"] == sid)
-        .map(|s| s["event_mode"].clone())
-        .unwrap_or(Value::Null);
-    let dir = work.join(&sid);
-    let current = active.as_ref().filter(|a| a.0 == sid);
-    ensure!(
-        !opts.watch || current.is_some(),
-        "No active session to follow. Use events without --watch"
-    );
+    let Selection {
+        sid,
+        mode,
+        dir,
+        mut live_info,
+    } = history.select(opts.session.clone(), opts.watch)?;
+    let id = history.id;
     let filter = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
@@ -591,7 +689,6 @@ pub fn events(opts: EventArgs) -> Result<()> {
         watch_layout(columns)
     });
     let mut gaps = Vec::new();
-    let mut live_info = current.map(|a| a.1.clone());
     loop {
         let end = read(&dir.join("end.json")).ok();
         let running = live_info.is_some() && end.is_none();
@@ -602,7 +699,7 @@ pub fn events(opts: EventArgs) -> Result<()> {
         let mut more = false;
         let limit = opts.limit.unwrap_or(100) as usize;
         let recent = first && opts.after.is_none() && (opts.limit.is_none() || opts.watch);
-        reader.scan(&dir, running, &mut gaps, |row| {
+        reader.scan(&dir, running, &mut gaps, |row, _| {
             let seq = row["seq"].as_u64().unwrap();
             if seq <= cursor.seq
                 || cursor.upper.is_some_and(|upper| seq > upper)
@@ -630,30 +727,13 @@ pub fn events(opts: EventArgs) -> Result<()> {
                 items.push_back(row);
             }
         })?;
-        if let Some(end) = end.as_ref() {
-            let last = end["last_seq"].as_u64().unwrap_or_default();
-            if last > reader.last {
-                gaps.push(gap(
-                    reader.last + 1,
-                    last,
-                    if reader.last == 0 {
-                        "expired"
-                    } else {
-                        "missing_tail"
-                    },
-                ));
-            }
-        } else if !running {
-            gaps.push(json!({"reason":"unclean_shutdown","first_seq":reader.last+1}));
-        }
-        if let Some(info) = &live_info {
-            if info["failed"] == true || info["lost"].as_u64().unwrap_or_default() > 0 {
-                let warning = json!({"reason":"writer_degraded","lost_count":info["lost"]});
-                if gaps.last() != Some(&warning) {
-                    gaps.push(warning);
-                }
-            }
-        }
+        finish_scan(
+            &reader,
+            end.as_ref(),
+            running,
+            live_info.as_ref(),
+            &mut gaps,
+        );
         if first
             && opts.after.is_some()
             && gaps.iter().any(|g| {
@@ -808,19 +888,12 @@ pub fn events(opts: EventArgs) -> Result<()> {
             break;
         }
         first = false;
-        std::thread::sleep(Duration::from_millis(250));
-        if !dir.join("end.json").exists() {
-            let identity =
-                client::resolve(opts.db.as_deref().context("Watching requires a DB")?)?.1;
-            live_info = match live(identity) {
-                Ok(info) => info.filter(|a| a.0 == sid).map(|a| a.1),
-                Err(_) if wait_for_end(&dir) => None,
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Watch disconnected. Last cursor {next}"))
-                }
-            };
-        }
+        live_info = refresh(
+            opts.db.as_deref().context("Watching requires a DB")?,
+            &sid,
+            &dir,
+        )
+        .with_context(|| format!("Watch disconnected. Last cursor {next}"))?;
     }
     Ok(())
 }
@@ -971,7 +1044,9 @@ mod tests {
         let mut gaps = vec![];
         let mut seen = vec![];
         reader
-            .scan(tmp.path(), true, &mut gaps, |v| seen.push(v["seq"].clone()))
+            .scan(tmp.path(), true, &mut gaps, |v, _| {
+                seen.push(v["seq"].clone())
+            })
             .unwrap();
         assert!(gaps.is_empty());
         fs::OpenOptions::new()
@@ -981,7 +1056,7 @@ mod tests {
             .write_all(b"}\n")
             .unwrap();
         reader
-            .scan(tmp.path(), false, &mut gaps, |v| {
+            .scan(tmp.path(), false, &mut gaps, |v, _| {
                 seen.push(v["seq"].clone())
             })
             .unwrap();

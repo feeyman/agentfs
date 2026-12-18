@@ -407,6 +407,7 @@ def lifecycle():
     p = mount("--no-events")
     try:
         assert "disabled" in cli("events", "demo", fail=True)
+        assert "disabled" in cli("conflicts", "demo", fail=True)
         assert "disabled" in cli("diff", "--live", "--stat", "--by-agent", "demo", fail=True)
         join("test", "open('ignore','w').close()")
     finally:
