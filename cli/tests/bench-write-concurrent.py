@@ -18,7 +18,10 @@ def main():
     parser.add_argument("--rounds", type=int, default=18)
     parser.add_argument("--single-only", action="store_true",
                         help="alternate the two patched builds with a single writer")
-    parser.add_argument("--wal-ab", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--patched-only", action="store_true",
+                       help="all three binaries support precise events, batching and join")
+    modes.add_argument("--wal-ab", action="store_true",
                         help="alternate WAL hints off/on using only the candidate")
     args = parser.parse_args()
     if not __debug__ or args.rounds < 1:
@@ -38,7 +41,7 @@ def main():
                   version(candidate): candidate}
         if len(builds) != 3:
             parser.error("expected three distinct release versions")
-    members = tuple(label for label in builds if args.wal_ab or builds[label] != original)
+    members = tuple(label for label in builds if args.wal_ab or args.patched_only or builds[label] != original)
 
     def select(label):
         if args.wal_ab:
@@ -64,8 +67,9 @@ def main():
                 sys.stdout.flush()
         if args.single_only:
             continue
-        # Only the two patched builds support joining a live workspace.
-        for label in reversed(members) if r % 2 else members:
+        # Rotate all eligible builds, including the first in --patched-only mode.
+        member_order = orders[r % len(orders)] if args.patched_only else members[::(-1 if r % 2 else 1)]
+        for label in member_order:
             row = bench(select(label), 3, True, True, False)
             out.writerow([r + 1, "3members", label, *row])
             sys.stdout.flush()

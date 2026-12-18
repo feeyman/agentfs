@@ -130,6 +130,9 @@ impl Writers {
     }
 
     fn observe(&mut self, tid: u32) -> bool {
+        if self.remaining == 0 && self.last == Some(tid) {
+            return false;
+        }
         if self.last.replace(tid).is_some_and(|last| last != tid) {
             self.remaining = MAX_BATCH;
         } else {
@@ -155,7 +158,10 @@ struct PendingWrite {
 
 // Start writeback of dirty WAL pages ahead of Turso's periodic header
 // sync. This hint never replaces a transaction, sync or FUSE reply.
-const WAL_HINT_INTERVAL: usize = 20;
+// An isolated writer commits each request separately. Wake the worker
+// less often here, keeping the shorter cadence for concurrent batches.
+const SINGLE_WAL_INTERVAL: usize = 25;
+const BATCH_WAL_INTERVAL: usize = 20;
 const WAL_HINT_BYTES: i64 = 8 * 1024 * 1024;
 
 #[derive(Default, Debug, PartialEq)]
@@ -260,13 +266,15 @@ impl WalHint {
         }
     }
 
-    fn committed(&mut self) {
+    fn committed(&mut self, interval: usize) {
         use std::sync::mpsc::TrySendError;
         let Some(tx) = &self.tx else {
             return;
         };
         self.count += 1;
-        if self.count < WAL_HINT_INTERVAL {
+        // Carry partial progress across changes of mode. A switch to a
+        // shorter interval can put count above the new threshold.
+        if self.count < interval {
             return;
         }
         self.count = 0;
@@ -371,7 +379,7 @@ impl Filesystem for AgentFSFuse {
                 w.reply.written(self.buffers[i].len() as u32);
                 if !self.buffers[i].is_empty() {
                     if let Some(wal) = &mut self.wal {
-                        wal.committed();
+                        wal.committed(BATCH_WAL_INTERVAL);
                     }
                 }
             } else {
@@ -1346,7 +1354,7 @@ impl Filesystem for AgentFSFuse {
                 reply.written(data_len as u32);
                 if let Some(wal) = &mut self.wal {
                     if data_len > 0 && file.as_agentfs_file().is_some() {
-                        wal.committed();
+                        wal.committed(SINGLE_WAL_INTERVAL);
                     }
                 }
             }
@@ -1692,7 +1700,7 @@ mod batch_tests {
         let weak = Arc::downgrade(&file);
         let mut hint = WalHint::attach(file, tx, Err(std::io::ErrorKind::WouldBlock.into()));
         assert!(hint.tx.is_none());
-        hint.committed();
+        hint.committed(BATCH_WAL_INTERVAL);
         assert_eq!(hint.count, 0);
         assert!(hint.stop().disabled);
         assert!(weak.upgrade().is_some());
@@ -1701,13 +1709,37 @@ mod batch_tests {
     }
 
     #[test]
+    fn wal_cadence_preserves_progress_across_mode_changes() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let mut hint = WalHint::start(tempfile::tempfile().unwrap(), move |_| {
+            sent.send(()).is_ok()
+        });
+        for _ in 1..SINGLE_WAL_INTERVAL {
+            hint.committed(SINGLE_WAL_INTERVAL);
+        }
+        assert_eq!(hint.count, SINGLE_WAL_INTERVAL - 1);
+        hint.committed(BATCH_WAL_INTERVAL);
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(hint.count, 0);
+        for _ in 1..BATCH_WAL_INTERVAL {
+            hint.committed(BATCH_WAL_INTERVAL);
+        }
+        for _ in BATCH_WAL_INTERVAL..SINGLE_WAL_INTERVAL {
+            hint.committed(SINGLE_WAL_INTERVAL);
+        }
+        assert_eq!(hint.count, SINGLE_WAL_INTERVAL - 1);
+        hint.committed(SINGLE_WAL_INTERVAL);
+        assert_eq!(hint.stop().submitted, 2);
+    }
+
+    #[test]
     fn wal_worker_stops_at_first_error() {
         let mut hint = WalHint::start(tempfile::tempfile().unwrap(), |_| false);
-        for _ in 1..WAL_HINT_INTERVAL {
-            hint.committed();
+        for _ in 1..BATCH_WAL_INTERVAL {
+            hint.committed(BATCH_WAL_INTERVAL);
         }
-        assert_eq!(hint.count, WAL_HINT_INTERVAL - 1);
-        hint.committed();
+        assert_eq!(hint.count, BATCH_WAL_INTERVAL - 1);
+        hint.committed(BATCH_WAL_INTERVAL);
         assert_eq!(
             hint.stop(),
             WalStats {
@@ -1733,15 +1765,15 @@ mod batch_tests {
             }
             true
         });
-        for _ in 0..WAL_HINT_INTERVAL {
-            hint.committed();
+        for _ in 0..BATCH_WAL_INTERVAL {
+            hint.committed(BATCH_WAL_INTERVAL);
         }
         assert_ne!(
             ready.recv_timeout(Duration::from_secs(5)).unwrap(),
             std::thread::current().id()
         );
-        for _ in 0..WAL_HINT_INTERVAL * 10 {
-            hint.committed();
+        for _ in 0..BATCH_WAL_INTERVAL * 10 {
+            hint.committed(BATCH_WAL_INTERVAL);
         }
         assert_eq!(hint.merged, 9);
         release.send(()).unwrap();
