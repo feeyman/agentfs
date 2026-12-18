@@ -2,7 +2,7 @@
 use super::{
     live_frame, render,
     table::{shorten, Screen},
-    Frame, Layout,
+    Frame, Layout, PathAgents,
 };
 use crate::opts::ContentOptions;
 use anyhow::{bail, Context, Result};
@@ -414,6 +414,7 @@ impl Sample {
         opts: &ContentOptions,
         alternate: bool,
         screen: Screen,
+        agents: Option<&PathAgents>,
     ) -> Result<(String, bool)> {
         if opts.since_last && self.before.is_none() {
             return Ok(("Baseline captured. Waiting for changes...\n".into(), false));
@@ -425,7 +426,7 @@ impl Sample {
         }
         let compact = mode.stat && !mode.patch;
         let layout = if compact {
-            Layout::Table(screen)
+            Layout::Table(screen, agents)
         } else {
             Layout::Terminal
         };
@@ -466,6 +467,7 @@ pub(super) async fn watch(addr: &str, db: &str, seconds: u64, opts: ContentOptio
     let mut screen = dimensions();
     let mut page = Page::default();
     let mut previous = None;
+    let mut agents = opts.by_agent.then(PathAgents::default);
     let mut visible: Option<Sample> = None;
     let mut next = Instant::now();
     let mut input = [0; 128];
@@ -503,6 +505,9 @@ pub(super) async fn watch(addr: &str, db: &str, seconds: u64, opts: ContentOptio
                     if visible.is_some() { eprintln!("\nLive session ended."); break; }
                     bail!("No live overlay session for {db}. Start exec or mount with fix3 or newer as the same user, or omit --live after exit.");
                 };
+                if let Some(index) = &mut agents {
+                    index.refresh(db).await?;
+                }
                 now = chrono::Local::now().format("%H:%M:%S").to_string();
                 let (head, before) = match head {
                     Some((id, frame)) => (Some(id), Some(Arc::new(frame))),
@@ -510,7 +515,7 @@ pub(super) async fn watch(addr: &str, db: &str, seconds: u64, opts: ContentOptio
                 };
                 let sample = Sample { base: File::open(base)?, before, after: Arc::new(current), time: now.clone(), head };
                 if opts.since_last { previous = Some(sample.after.clone()); }
-                let (report, table) = sample.report(&opts, state.alternate, screen)?;
+                let (report, table) = sample.report(&opts, state.alternate, screen, agents.as_ref())?;
                 if !opts.since_last || report != "No changes\n" {
                     if opts.since_last { state.top = 0; state.saved = 0; }
                     page = Page::new(&report, table, screen.cols);
@@ -521,7 +526,7 @@ pub(super) async fn watch(addr: &str, db: &str, seconds: u64, opts: ContentOptio
         }
         let Some(sample) = &visible else { continue };
         if rebuild {
-            let (report, table) = sample.report(&opts, state.alternate, screen)?;
+            let (report, table) = sample.report(&opts, state.alternate, screen, agents.as_ref())?;
             page = Page::new(&report, table, screen.cols);
         }
         let mut title = screen.title(&now, seconds, opts.since_last);

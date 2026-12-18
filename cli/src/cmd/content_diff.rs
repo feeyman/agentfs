@@ -4,6 +4,7 @@ mod head;
 mod table;
 mod viewer;
 use super::live_diff::{self, Index, LiveIndex};
+use super::workspace::events::PathAgents;
 use crate::opts::{Against, ContentOptions};
 use agentfs_sdk::{
     filesystem::AgentFS as Delta, AgentFSOptions, FileSystem, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
@@ -267,10 +268,10 @@ fn escaped(path: &str) -> String {
     out
 }
 
-enum Layout {
+enum Layout<'a> {
     Plain,
     Terminal,
-    Table(Screen),
+    Table(Screen, Option<&'a PathAgents>),
 }
 
 fn render(
@@ -278,7 +279,7 @@ fn render(
     prev: Option<&Frame>,
     current: &Frame,
     opts: &ContentOptions,
-    layout: Layout,
+    layout: Layout<'_>,
 ) -> Result<String> {
     let patch = opts.patch || (opts.since_last && !opts.stat && !opts.content);
     let mut rows = Vec::new();
@@ -309,6 +310,7 @@ fn render(
             _ => 'M',
         };
         let kind = new.or(old).unwrap().kind;
+        let raw_path = path;
         let path = escaped(path);
         if !opts.stat && !patch {
             writeln!(body, "{status} {kind} /{path}")?;
@@ -368,8 +370,10 @@ fn render(
                 )?;
             }
         }
-        if matches!(layout, Layout::Table(_)) {
-            rows.push(Row::new(status, path, now, lines));
+        if let Layout::Table(_, agents) = layout {
+            let mut row = Row::new(status, path, now, lines);
+            row.agent = agents.map(|index| index.label(raw_path));
+            rows.push(row);
         } else if opts.stat {
             let counts = lines.map_or_else(|| "binary/large".into(), |(a, d)| format!("+{a} -{d}"));
             writeln!(
@@ -378,7 +382,7 @@ fn render(
             )?;
         }
     }
-    if let Layout::Table(screen) = layout {
+    if let Layout::Table(screen, _) = layout {
         if !rows.is_empty() {
             return Ok(table::format_table(screen, &mut rows, added, deleted));
         }
@@ -460,7 +464,8 @@ pub async fn show(
         return Ok(());
     }
 
-    let compact = watch && opts.stat && !opts.patch;
+    let compact = (watch || opts.by_agent) && opts.stat && !opts.patch;
+    let mut agents = opts.by_agent.then(PathAgents::default);
     let db = options.db_path()?;
     let addr = live_diff::address(&db, 2)?;
     if watch && tty {
@@ -488,6 +493,9 @@ pub async fn show(
             bail!("No live overlay session for {db}. Start exec or mount with fix3 or newer as the same user, or omit --live after exit.");
         };
 
+        if let Some(index) = &mut agents {
+            index.refresh(&db).await?;
+        }
         let text = if opts.since_last && previous.is_none() {
             "Baseline captured. Waiting for changes...\n".to_owned()
         } else {
@@ -497,7 +505,7 @@ pub async fn show(
                 &current,
                 &opts,
                 if compact {
-                    Layout::Table(Screen::current())
+                    Layout::Table(Screen::current(), agents.as_ref())
                 } else {
                     single()
                 },

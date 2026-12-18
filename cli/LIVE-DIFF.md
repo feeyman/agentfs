@@ -1,6 +1,6 @@
-# AgentFS 0.6.4-pr349-cf78732-fix6 实时对比与翻页
+# AgentFS 0.6.4-pr349-cf78732-fix8.11 实时对比与翻页
 
-适用于 Linux x86_64。实时比较需要在同一台机器上使用同一用户、同一挂载与网络命名空间。两个终端都将 DB 设为同一个 overlay 数据库。已运行的 fix3、fix4、fix5 会话可直接用 fix6 查看。更早版本的会话请先正常退出，再用新版启动。无需重新初始化数据库。
+适用于 Linux x86_64。实时比较需要在同一台机器上使用同一用户、同一挂载与网络命名空间。两个终端都将 DB 设为同一个 overlay 数据库。普通实时对比可查看 fix3 起的会话。按成员分组需要开启文件事件的 Fix8 或更新版本。更早版本的会话请先正常退出，再用新版启动。无需重新初始化数据库。
 
 ## 启动和监看
 
@@ -16,6 +16,9 @@ agentfs exec "$DB" codex
 ```bash
 # 实时查看文件大小和增删行数，标题显示比较基准
 agentfs diff --live --watch --stat "$DB"
+
+# 按当前挂载会话中操作过各路径的成员分组
+agentfs diff --live --watch --stat --by-agent "$DB"
 
 # 同时查看 .git 和 .agentfs 的变动
 agentfs diff --live --watch --stat --all "$DB"
@@ -102,7 +105,11 @@ agentfs diff --live --patch --file ceph_health_check.sh "$DB" | less
 
 带 --watch 和 --stat 且未加 --patch 时，显示 STATUS、FILE、SIZE、ADDED 和 DELETED 五列。SIZE 是当前大小，按 1024 换算，删除后显示 0 B。二进制和大文件的行数用短横线表示。从紧凑统计表启动时，默认跳过所有层级的 .git 和 .agentfs，保留 .gitignore。可用 --all 或通过 --file 指定内部路径，显式 --exclude 仍优先。
 
-文件按目录分组，根目录文件排在最前。终端较窄时省略路径中段，文件过多时可以翻页，汇总仍包括全部筛选结果。重定向到文件时保留完整路径和所有记录。查看旧大小和新大小的精确字节数可用单次查询 agentfs diff --live --stat "$DB"。
+Fix8.11 增加 `--live --stat --by-agent`，可选 `--watch`。表格在 STATUS 后增加 AGENT 列，先按成员显示名组合分组，再按目录排序。每个路径只计一次。比如 `codex+qwen` 表示两个名字在本次挂载中都成功操作过该路径，增删行数仍为整个文件相对比较基准的净差异。重命名记录匹配来源和目标路径。同名成员合并展示，逐次操作与成员 ID 可用 `agentfs events "$DB" --path 相对路径` 查询。
+
+没有对应事件或身份无法确认时显示 `unknown`。日志有缺口时组名末尾附加 `+?`。事件异步落盘，最近的变化可能在下一次刷新时补齐。分组覆盖当前会话，切换 Git HEAD 后也不清空。无法与 `--since-last` 或 `--patch` 同时指定，监看中仍可按 p 切换到文件补丁。
+
+默认统计表按目录分组，根目录文件排在最前。终端较窄时省略路径中段，文件过多时可以翻页，汇总仍包括全部筛选结果。重定向到文件时保留完整路径和所有记录。查看旧大小和新大小的精确字节数可用单次查询 agentfs diff --live --stat "$DB"。
 
 ## 输出和筛选
 

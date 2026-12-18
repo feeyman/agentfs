@@ -2,7 +2,7 @@
 # Usage: bash test-watch-pager.sh <viewer> [fix3-or-newer host]
 set -euo pipefail
 export viewer=$(realpath "$1")
-host=$(realpath "${2:-$1}")
+export host=$(realpath "${2:-$1}")
 work=$(mktemp -d)
 cd "$work"
 export work HOME="$work/home" TMPDIR="$work/tmp" DB="$work/.agentfs/sample.db"
@@ -100,6 +100,13 @@ try:
     expect('Files 34-40/40',b'G')
     expect('Files 1-7/40',b'g')
     finish()
+    if 'events' in subprocess.check_output([os.environ['host'], '--help'], text=True):
+        start('--stat','--by-agent','--file','aaa.txt')
+        grouped = expect('Files 1-1/1')
+        assert 'AGENT' in grouped and 'aaa.txt' in grouped and 'bash' in grouped, grouped
+        expect('Rows 1-21/', b'p')
+        assert 'AGENT' in expect('Files 1-1/1', b'p')
+        finish()
     start('--patch','--file','aaa.txt','--no-strike')
     first = expect('Rows 1-21/405')
     assert 'old value' in first and '9;91m' not in first

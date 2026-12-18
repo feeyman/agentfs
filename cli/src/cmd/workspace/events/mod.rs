@@ -3,6 +3,7 @@ mod query;
 mod store;
 use super::*;
 use parking_lot::Mutex;
+pub(crate) use query::PathAgents;
 pub use query::{events, EventArgs};
 use serde_json::{json, Value};
 use std::{

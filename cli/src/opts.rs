@@ -20,6 +20,9 @@ pub struct ContentOptions {
     /// Show size and line counts (with --watch, PgUp/PgDn scroll and p toggles the patch)
     #[arg(long)]
     pub stat: bool,
+    /// Group --live --stat files by agents that touched each path in the current session
+    #[arg(long, requires_all = ["live", "stat"], conflicts_with_all = ["patch", "since_last"])]
+    pub by_agent: bool,
     /// Include .git and .agentfs in the compact watch table
     #[arg(long, requires_all = ["watch", "stat"], conflicts_with = "patch")]
     pub all: bool,

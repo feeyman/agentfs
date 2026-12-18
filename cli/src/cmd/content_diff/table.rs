@@ -80,6 +80,7 @@ pub(super) fn shorten(name: &str, width: usize) -> String {
 }
 
 pub(super) struct Row {
+    pub(super) agent: Option<String>,
     status: char,
     path: String,
     size: String,
@@ -94,6 +95,7 @@ impl Row {
             None => ("-".into(), "-".into()),
         };
         Self {
+            agent: None,
             status,
             path,
             size: size(bytes),
@@ -110,10 +112,10 @@ pub(super) fn format_table(
     deleted: usize,
 ) -> String {
     let count = rows.len();
-    // Show root files first, then group nested files by directory.
+    // Within each optional agent group, put root files before nested directories.
     rows.sort_by_cached_key(|row| {
         let (dir, name) = row.path.rsplit_once('/').unwrap_or(("", &row.path));
-        (dir.to_lowercase(), name.to_lowercase())
+        (row.agent.clone(), dir.to_lowercase(), name.to_lowercase())
     });
     let mut summary = format!(
         "{count} {} changed, {added} {}(+), {deleted} {}(-)",
@@ -163,6 +165,19 @@ pub(super) fn format_table(
         .max(headers[4].len())
         + if wide { 4 } else { 1 };
     let fixed = status + size + plus + minus + gap;
+    let agent_width = rows
+        .iter()
+        .filter_map(|r| r.agent.as_deref())
+        .map(UnicodeWidthStr::width)
+        .max()
+        .map(|n| {
+            n.max(5).min(
+                (screen.cols / 3)
+                    .min(screen.cols.saturating_sub(fixed + gap + 8))
+                    .max(5),
+            )
+        });
+    let fixed = fixed + agent_width.map_or(0, |n| n + gap);
     let file = rows
         .iter()
         .map(|r| r.path.width())
@@ -173,13 +188,20 @@ pub(super) fn format_table(
     let width = fixed + file;
     if file < 4 {
         // Even the smallest viewport must keep every file accessible.
-        let mut out = String::from("S FILE\n------\n");
+        let mut out = if agent_width.is_some() {
+            String::from("S AGENT FILE\n------------\n")
+        } else {
+            String::from("S FILE\n------\n")
+        };
         for row in rows {
+            let prefix = row.agent.as_ref().map_or_else(String::new, |name| {
+                format!("{} ", shorten(name, screen.cols / 3))
+            });
             writeln!(
                 out,
-                "{} {}",
+                "{} {prefix}{}",
                 row.status,
-                shorten(&row.path, screen.cols.saturating_sub(2))
+                shorten(&row.path, screen.cols.saturating_sub(2 + prefix.width()))
             )
             .unwrap();
         }
@@ -187,22 +209,24 @@ pub(super) fn format_table(
         return out;
     }
     let mut out = String::new();
-    let emit = |out: &mut String, [s, path, bytes, a, d]: [&str; 5]| {
+    let emit = |out: &mut String, agent: &str, [s, path, bytes, a, d]: [&str; 5]| {
+        write!(out, "{s:<status$}").unwrap();
+        if let Some(width) = agent_width {
+            let name = shorten(agent, width);
+            let pad = width - name.width() + gap;
+            write!(out, "{name}{:pad$}", "").unwrap();
+        }
         let path = shorten(path, file);
         let pad = file - path.width() + gap;
-        writeln!(
-            out,
-            "{s:<status$}{path}{:pad$}{bytes:<size$}{a:>plus$}{d:>minus$}",
-            ""
-        )
-        .unwrap();
+        writeln!(out, "{path}{:pad$}{bytes:<size$}{a:>plus$}{d:>minus$}", "").unwrap();
     };
-    emit(&mut out, headers);
+    emit(&mut out, "AGENT", headers);
     writeln!(out, "{}", "-".repeat(width)).unwrap();
     // The interactive pager slices this report, keeping the header and totals.
     for r in rows {
         emit(
             &mut out,
+            r.agent.as_deref().unwrap_or(""),
             [
                 &r.status.to_string(),
                 &r.path,
@@ -266,6 +290,35 @@ A       output/result.txt          512 B        +10         -0
             assert!(text.lines().all(|line| line.width() <= cols), "{text}");
             assert_eq!(text.lines().count(), 36);
             assert!(text.contains("32 files"));
+        }
+    }
+
+    #[test]
+    fn shared_paths_align_by_agent_in_terminal_cells() {
+        let mut rows = [
+            Row::new('M', "测试.txt".into(), 2048, Some((3, 2))),
+            Row::new('A', "new".into(), 512, Some((1, 0))),
+        ];
+        rows[0].agent = Some("助手+qwen".into());
+        rows[1].agent = Some("codex".into());
+        for cols in [16, 32, 42, 65, 80, usize::MAX] {
+            let text = format_table(Screen { cols, rows: 24 }, &mut rows, 4, 2);
+            assert!(text.lines().all(|line| line.width() <= cols), "{text}");
+            assert!(text.lines().next().unwrap().contains("AGENT"));
+            if cols >= 65 {
+                let mut lines = text.lines();
+                let header = lines.next().unwrap();
+                let first = lines.nth(1).unwrap();
+                let second = lines.next().unwrap();
+                assert!(first.contains("codex"));
+                assert!(second.contains("助手+qwen"));
+                assert_eq!(header.find("FILE"), first.find("new"));
+                assert_eq!(
+                    header.find("FILE").unwrap(),
+                    second.split("测试").next().unwrap().width()
+                );
+                assert_eq!(header.width(), second.width());
+            }
         }
     }
 

@@ -45,6 +45,51 @@ def stop(p):
     assert p.wait(8) == 0
 
 
+def by_agent():
+    args = ["diff", "--live", "--stat", "--by-agent"]
+    assert "--by-agent" in cli("diff", "--help")
+    assert "--stat" in cli("diff", "--live", "--by-agent", "demo", fail=True)
+    assert "--live" in cli("diff", "--stat", "--by-agent", "demo", fail=True)
+    p = mount()
+    observer = None
+    try:
+        join("codex", "open('shared.txt','w').write('first\\n')")
+        join("qwen", "import os; open('tmp','w').write('next\\n'); os.replace('tmp','shared.txt')")
+        join("codex", "open('own.txt','w').write('file\\n')")
+        Path("mnt/outside.txt").write_text("external\n")
+        report = cli(*args, "demo", "--file", "shared.txt", "--file", "own.txt", "--file", "outside.txt")
+        print(report)
+        assert report.splitlines()[0].split() == ["STATUS", "AGENT", "FILE", "SIZE", "ADDED", "DELETED"]
+        assert [line.split()[1:3] for line in report.splitlines()[2:5]] == [
+            ["codex", "own.txt"], ["codex+qwen", "shared.txt"], ["unknown", "outside.txt"]]
+        assert "3 files changed, 3 insertions(+)" in report
+        output = Path("by-agent.txt")
+        with output.open("w") as stream:
+            observer = sp.Popen([exe, "diff", "--live", "--watch", "--stat", "--by-agent",
+                                 Path(".agentfs/demo.db").resolve()], stdout=stream)
+            for fragment in ("codex+qwen", "claude+codex+qwen"):
+                for _ in range(250):
+                    if fragment in output.read_text():
+                        break
+                    assert observer.poll() is None
+                    time.sleep(.025)
+                else:
+                    raise AssertionError(output.read_text())
+                if fragment == "codex+qwen":
+                    join("claude", "open('shared.txt','a').write('last\\n')")
+    finally:
+        stop(p)
+        if observer:
+            assert observer.wait(8) == 0
+    p = mount()
+    try:
+        report = cli(*args, "--file", "shared.txt", "demo")
+        assert "unknown" in report and "codex" not in report
+    finally:
+        stop(p)
+    print("PASS by-agent shared paths, rename, unknown, watch refresh, session isolation")
+
+
 def watch_table():
     p = mount()
     output = Path("watch.txt")
@@ -362,6 +407,7 @@ def lifecycle():
     p = mount("--no-events")
     try:
         assert "disabled" in cli("events", "demo", fail=True)
+        assert "disabled" in cli("diff", "--live", "--stat", "--by-agent", "demo", fail=True)
         join("test", "open('ignore','w').close()")
     finally:
         stop(p)
@@ -393,6 +439,7 @@ with tempfile.TemporaryDirectory() as work:
     record = Path(f"/tmp/agentfs-workspaces-{os.geteuid()}/{db.st_dev}-{db.st_ino}.json")
     try:
         history()
+        by_agent()
         watch_table()
         edges()
         modes()

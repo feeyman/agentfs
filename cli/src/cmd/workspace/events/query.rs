@@ -50,7 +50,7 @@ use anyhow::bail;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use chrono::{DateTime, Utc};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     io::{BufRead, BufReader, Seek, Write},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -212,6 +212,10 @@ fn wait_for_end(dir: &Path) -> bool {
 }
 
 fn live(identity: Identity) -> Result<Option<(String, Value)>> {
+    runtime()?.block_on(live_status(identity))
+}
+
+async fn live_status(identity: Identity) -> Result<Option<(String, Value)>> {
     let record = identity.record()?;
     if !record.try_exists()? {
         return Ok(None);
@@ -224,14 +228,12 @@ fn live(identity: Identity) -> Result<Option<(String, Value)>> {
         session.events_v1,
         "Active service has no events support. Upgrade to fix8"
     );
-    let status = runtime()?.block_on(async {
-        let mut client = client::connect(identity, None, true).await?;
-        match receive(&mut client).await? {
-            Response::Events(info) => Ok(info),
-            Response::Error(e) => bail!("{e}"),
-            _ => bail!("Expected event status"),
-        }
-    })?;
+    let mut client = client::connect(identity, None, true).await?;
+    let status = match receive(&mut client).await? {
+        Response::Events(info) => info,
+        Response::Error(e) => bail!("{e}"),
+        _ => bail!("Expected event status"),
+    };
     Ok(Some((session.session_id, status)))
 }
 
@@ -302,6 +304,95 @@ impl Reader {
             }
         }
         Ok(())
+    }
+}
+
+// One reader per live diff. Keep path history across refreshes even when a
+// file temporarily disappears from the diff. Never follow another session.
+#[derive(Default)]
+pub(crate) struct PathAgents {
+    session: Option<String>,
+    reader: Reader,
+    names: HashMap<String, BTreeSet<String>>,
+    incomplete: bool,
+}
+
+impl PathAgents {
+    pub(crate) async fn refresh(&mut self, db: &str) -> Result<()> {
+        let path = Path::new(db);
+        let (sid, info) = live_status(Identity::read(path)?)
+            .await?
+            .context("--by-agent requires an active Fix8 or newer mount")?;
+        let dir = Path::new(info["directory"].as_str().context(
+            "Event recording disabled or unavailable. Omit --by-agent or start a mount with events enabled"
+        )?);
+        let workspace = store::workspace(path)?;
+        ensure!(
+            self.session.as_ref().is_none_or(|old| old == &sid),
+            "Mount session changed. Restart diff --by-agent"
+        );
+        if self.session.is_none() {
+            let meta = read(&dir.join("session.json"))?;
+            ensure!(
+                meta["session_id"] == sid && meta["workspace_id"] == workspace,
+                "Event identity mismatch"
+            );
+            self.session = Some(sid.clone());
+        }
+        let mut gaps = Vec::new();
+        let mut missing = info["failed"] == true || info["lost"].as_u64().unwrap_or(0) > 0;
+        let names = &mut self.names;
+        self.reader.scan(dir, true, &mut gaps, |row| {
+            if row["session_id"] != sid || row["workspace_id"] != workspace {
+                missing = true;
+                return;
+            }
+            if row["kind"] != "file" || row["result"] != "ok" {
+                return;
+            }
+            let name = match (
+                row["attribution"].as_str(),
+                row["agent_id"].as_str(),
+                row["name"].as_str(),
+            ) {
+                (Some("direct" | "descendant"), Some(_), Some(name))
+                    if validate_name(name).is_ok() =>
+                {
+                    name
+                }
+                _ => "unknown",
+            };
+            for key in ["path", "new_path"] {
+                if let Some(path) = row[key].as_str() {
+                    let set = match names.get_mut(path) {
+                        Some(set) => set,
+                        None => names.entry(path.to_owned()).or_default(),
+                    };
+                    if !set.contains(name) {
+                        set.insert(name.to_owned());
+                    }
+                }
+            }
+        })?;
+        self.incomplete |= missing || !gaps.is_empty();
+        Ok(())
+    }
+
+    pub(crate) fn label(&self, path: &str) -> String {
+        let mut label = self.names.get(path).map_or_else(
+            || "unknown".into(),
+            |names| {
+                names
+                    .iter()
+                    .map(|s| s.replace('\\', "\\\\").replace('+', "\\+"))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            },
+        );
+        if self.incomplete {
+            label.push_str("+?");
+        }
+        label
     }
 }
 
