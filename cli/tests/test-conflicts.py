@@ -1,4 +1,5 @@
 """Fix10 single-session replay and live queries on disposable Linux overlays."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -81,6 +82,22 @@ def replay():
     assert load(event(a, 2), event(b, 1))["unknown"] == {"clock_reversed": 1}
     result = load(event(a, 0), event(b, 1, seq=3))
     assert result["incomplete"] and not result["items"] and result["gaps"][0]["reason"] == "missing"
+    manifest = directory / "session.json"
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "writable_handles": True}))
+    one = event(a, 0, op="OPEN_WRITE", kind="handle", object_id="obj", fh=1)
+    two = event(b, 30, op="OPEN_WRITE", kind="handle", object_id="obj", fh=2)
+    leave = event(a, 1, op="LEAVE", kind="member")
+    release = event(a, 1, op="RELEASE_WRITE", kind="handle", object_id="obj", fh=1)
+    assert load(one, two)["items"][0]["reason"] == "overlapping_writers"
+    assert not load(one, leave, two)["items"]
+    assert not load(one, release, two)["items"]
+    assert not load(one, {**two, "object_id": "different"})["items"]
+    result = load(one, {**two, "seq": 3})
+    assert result["incomplete"] and not result["items"]
+    assert not load(one, event(b, 1, op="UNLINK", object_id="obj", result="error"))["items"]
+    assert not load(one, event(a, 1, op="UNLINK", object_id="obj"))["items"]
+    result = load(one, {**two, "attribution": "unknown"})
+    assert not result["items"] and result["unknown"] == {"unknown_member": 1}
     load(event(a, 0), event(b, 1))
     journal.write_text(journal.read_text().replace("\n", "\nbad\n", 1))
     result = query()
@@ -103,6 +120,7 @@ def live(binary, previous):
             watch = sp.Popen([exe, "conflicts", db, "--watch", "--format", "json"],
                              text=True, stdout=sp.PIPE)
             start = update()
+            assert not start["writable_handles"]
             assert start["running"] and start["session_id"] != previous and not start["items"]
             assert query("--session", previous)["incomplete"]
             writer = sp.Popen([exe, "join", "--name", "codex", "demo", "sh", "-ec",
@@ -141,6 +159,131 @@ def live(binary, previous):
             watch.wait(5)
 
 
+@contextmanager
+def holding(name, code):
+    script = f"{code}\nprint('ready', flush=True)\ninput()"
+    p = sp.Popen([exe, "join", "--name", name, db, sys.executable, "-c", script],
+                 stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+    try:
+        assert select.select([p.stdout], [], [], 8)[0]
+        assert p.stdout.readline().strip() == "ready"
+        yield
+    finally:
+        try:
+            p.communicate("\n", timeout=8)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(5)
+        assert p.returncode == 0
+
+
+def handles():
+    def join(code):
+        return cli("join", "--name", "other", db, sys.executable, "-c", code)
+
+    def read_update():
+        assert select.select([watch.stdout], [], [], 8)[0], "watch timed out"
+        return json.loads(watch.stdout.readline())
+
+    for args in (["--no-events"], ["--backend", "nfs"]):
+        assert "--conflicts" in cli("exec", *args, "--conflicts", "warn", db, "true", fail=True)
+    cli("exec", "--conflicts", "warn", "--cached-events", db, "sh", "-ec", "exec 3>>managed")
+    managed = query()
+    assert managed["writable_handles"] and managed["event_mode"] == "cached"
+    assert not managed["items"]
+    watch = None
+    try:
+        with mounted(exe, db, Path("mnt"), options=["--conflicts", "warn"]):
+            watch = sp.Popen([exe, "conflicts", db, "--watch", "--format", "json"],
+                             text=True, stdout=sp.PIPE)
+            start = read_update()
+            assert start["writable_handles"] and start["version"] == 2 and not start["items"]
+            with holding("one", """
+files = [open(k, 'ab') for k in ('held', 'src', 'dst', 'deleted', 'held')]
+open('closed', 'ab').close()
+"""):
+                join("open('held', 'rb').close(); open('closed', 'ab').close()")
+                assert not query()["items"]
+                with holding("two", "files = [open('held','r+b'), open('held','ab')]"):
+                    overlap, = read_update()["items"]
+                    assert overlap["reason"] == "overlapping_writers", overlap
+                    assert overlap["path"] == "held"
+                    assert overlap["first"]["name"] == "one" and overlap["trigger"]["name"] == "two"
+                    assert overlap["first"]["object_id"] == overlap["trigger"]["object_id"]
+                    assert overlap["first"]["fh"] != overlap["trigger"]["fh"]
+                    join("import os; os.remove('held')")
+                    deleted = read_update()["items"]
+                    assert len(deleted) == 2 and {d["first"]["name"] for d in deleted} == {"one", "two"}
+                    assert all(d["reason"] == "unlink_while_open" for d in deleted)
+                join("import os; os.replace('src','dst')")
+                rename = read_update()["items"]
+                assert {d["reason"] for d in rename} == {"rename_while_open", "replace_while_open"}, rename
+                assert all(d["path"] == "dst" and d["trigger"]["source_path"] == "src" for d in rename)
+                assert len({d["first"]["object_id"] for d in rename}) == 2
+                join("import os; os.unlink('deleted'); open('deleted','ab').close()")
+                removed, = read_update()["items"]
+                assert removed["reason"] == "unlink_while_open" and removed["path"] == "deleted"
+                join("open('dst', 'ab').close()")
+                moved, = read_update()["items"]
+                assert moved["path"] == "dst" and moved["reason"] == "overlapping_writers"
+                assert moved["first"]["object_id"] == rename[0]["trigger"]["object_id"]
+            join("open('dst', 'ab').close()")
+            final = query()
+            assert not final["incomplete"] and final["items"] == [overlap, *deleted, *rename, removed, moved], final
+            assert not Path("mnt/held").exists() and Path("mnt/deleted").exists()
+            assert "src -> dst" in cli("conflicts", db)
+        assert not read_update()["running"]
+        assert watch.wait(5) == 0 and query()["items"] == final["items"]
+    finally:
+        if watch and watch.poll() is None:
+            watch.kill()
+            watch.wait(5)
+    print("PASS FUSE handle overlap, deduplication, close, deletion, rename source and replacement")
+
+
+def parity():
+    outputs = []
+    for i, options in enumerate([[], ["--conflicts", "warn"]]):
+        with mounted(exe, db, Path("mnt"), options=options):
+            path = f"parity-{i}"
+            with holding("writer", f"f = open('{path}', 'ab'); f.write(b'initial'); f.flush()"):
+                outputs.append(cli("join", "--name", "second", db, sys.executable, "-c", f"""
+import os
+p = '{path}'
+with open(p, 'ab') as f:
+    print(f.write(b' second'))
+try:
+    open(p, 'xb')
+except OSError as e:
+    print(e.errno)
+os.replace(p, p + '.renamed')
+print(open(p + '.renamed', 'rb').read())
+os.unlink(p + '.renamed')
+print(os.path.exists(p + '.renamed'))
+"""))
+        result = query()
+        reasons = [item["reason"] for item in result["items"]]
+        assert result["writable_handles"] == bool(i)
+        assert ("overlapping_writers" in reasons) == bool(i), reasons
+        assert ("rename_while_open" in reasons) == bool(i), reasons
+        assert ("unlink_while_open" in reasons) == bool(i), reasons
+        assert "rapid_overwrite" in reasons
+    assert outputs[0] == outputs[1] == "7\n17\nb'initial second'\nFalse\n", outputs
+    print("PASS same append length, exclusive-create errno, content and removal with warn off/on")
+
+
+def aliases():
+    with mounted(exe, db, Path("mnt"), options=["--conflicts", "warn"]):
+        with holding("owner", "import os; f = open('original', 'ab'); os.link('original','alias')"):
+            cli("join", "--name", "second", db, "sh", "-ec", "exec 3>>alias")
+    result = query()
+    item, = result["items"]
+    assert result["incomplete"] and result["unknown"]["unknown_path"] == 1, result
+    assert item["reason"] == "overlapping_writers" and item["path"] is None
+    print("PASS same-object hard links without guessing an ambiguous path")
+
+
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     try:
@@ -152,5 +295,8 @@ with tempfile.TemporaryDirectory() as work:
         live(exe, previous)
         if legacy:
             live(legacy, previous)
+        handles()
+        parity()
+        aliases()
     finally:
         os.chdir("/")

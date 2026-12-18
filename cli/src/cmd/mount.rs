@@ -34,7 +34,7 @@ const DEFAULT_NFS_PORT: u32 = 11111;
 #[derive(Debug, Clone)]
 pub struct MountArgs {
     #[cfg(target_os = "linux")]
-    pub event_mode: super::workspace::EventMode,
+    pub event_config: super::workspace::EventConfig,
     /// The agent filesystem ID or path.
     pub id_or_path: String,
     /// The mountpoint path.
@@ -61,6 +61,10 @@ pub fn mount(args: MountArgs) -> Result<()> {
     match args.backend {
         MountBackend::Fuse => mount_fuse(args, None),
         MountBackend::Nfs => {
+            anyhow::ensure!(
+                !args.event_config.writable_handles,
+                "--conflicts requires a Linux FUSE overlay"
+            );
             let rt = crate::get_runtime();
             rt.block_on(mount_nfs_backend(args))
         }
@@ -192,23 +196,36 @@ pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>
             .as_ref()
             .map(|f| f.session_id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if args.event_config.writable_handles {
+            anyhow::ensure!(
+                local && base.is_some() && claim.is_some(),
+                "--conflicts requires a local FUSE overlay"
+            );
+        }
         let recorder = match &base {
             Some(base)
-                if args.event_mode != super::workspace::EventMode::Off && claim.is_some() =>
+                if args.event_config.mode != super::workspace::EventMode::Off
+                    && claim.is_some() =>
             {
                 super::workspace::events::Recorder::start(
                     &live_path,
                     base,
                     &live_mount,
                     &session_id,
-                    args.event_mode,
+                    args.event_config,
                 )
             }
             _ => Default::default(),
         };
+        if args.event_config.writable_handles && !recorder.enabled() {
+            anyhow::bail!(
+                "--conflicts requires event recording: {}",
+                recorder.warning.as_deref().unwrap_or("unavailable")
+            );
+        }
         let wal = if local
             && recorder.enabled()
-            && args.event_mode == super::workspace::EventMode::Precise
+            && args.event_config.mode == super::workspace::EventMode::Precise
         {
             crate::fuse::WalHint::open(&live_path)
         } else {

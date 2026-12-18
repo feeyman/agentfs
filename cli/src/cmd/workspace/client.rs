@@ -102,10 +102,10 @@ pub fn launch(
     command: PathBuf,
     args: Vec<String>,
     create: bool,
-    event_mode: EventMode,
+    event_config: EventConfig,
 ) -> ! {
     let result =
-        runtime().and_then(|rt| rt.block_on(run(id, name, command, args, create, event_mode)));
+        runtime().and_then(|rt| rt.block_on(run(id, name, command, args, create, event_config)));
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
@@ -121,7 +121,7 @@ async fn run(
     command: PathBuf,
     args: Vec<String>,
     create: bool,
-    event_mode: EventMode,
+    event_config: EventConfig,
 ) -> Result<i32> {
     let (path, identity) = resolve(&id).context(INACTIVE)?;
     let name = name.unwrap_or_else(|| {
@@ -147,7 +147,7 @@ async fn run(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        send(&mut socket, &(&path, identity, name, event_mode)).await?;
+        send(&mut socket, &(&path, identity, name, event_config)).await?;
         socket
     } else {
         connect(identity, Some(name), false).await?

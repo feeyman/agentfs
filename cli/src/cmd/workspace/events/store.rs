@@ -113,7 +113,7 @@ impl Journal {
         base: &str,
         mount: &Path,
         session: &str,
-        mode: EventMode,
+        config: EventConfig,
     ) -> Result<Self> {
         let root = root()?;
         let base = fs::canonicalize(base)?;
@@ -137,7 +137,10 @@ impl Journal {
         let initial = dir.join("00000000000000000001.jsonl");
         let file = create(&initial)?;
         prune(&work, &initial)?;
-        let meta = json!({"version":1,"workspace_id":id,"session_id":session,"db":db,"base":base,"event_mode":mode,"started_at":now()});
+        let mut meta = json!({"version":1,"workspace_id":id,"session_id":session,"db":db,"base":base,"event_mode":config.mode,"started_at":now()});
+        if config.writable_handles {
+            meta["writable_handles"] = json!(true);
+        }
         publish(&dir, "session.json", &meta)?;
         let (tx, rx) = mpsc::sync_channel::<Queued>(8192);
         let (finish, done) = mpsc::channel();

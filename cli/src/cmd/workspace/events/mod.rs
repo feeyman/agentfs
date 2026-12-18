@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub(crate) struct Recorder {
     journal: Option<Arc<Journal>>,
     pub(crate) mode: EventMode,
+    writable_handles: bool,
     pub(crate) warning: Option<String>,
     members: Arc<Mutex<HashMap<u32, Arc<RegisteredMember>>>>,
     // Bounded hints only. A cached number is never evidence of membership.
@@ -90,12 +91,13 @@ impl Recorder {
         base: &str,
         mount: &Path,
         session: &str,
-        mode: EventMode,
+        config: EventConfig,
     ) -> Self {
-        match Journal::start(path, base, mount, session, mode) {
+        match Journal::start(path, base, mount, session, config) {
             Ok(log) => Self {
                 journal: Some(Arc::new(log)),
-                mode,
+                mode: config.mode,
+                writable_handles: config.writable_handles,
                 ..Self::default()
             },
             Err(e) => {
@@ -410,14 +412,37 @@ impl Capture {
         }
     }
 
-    pub(crate) fn opened(&mut self, ino: u64) {
-        if self.recorder.enabled() {
-            self.object(ino).handles += 1;
+    // Called only after a successful CREATE or OPEN. Keep the original
+    // writable decision on the handle, since RELEASE can run on another thread.
+    pub(crate) fn opened(&mut self, tid: u32, ino: u64, fh: u64, flags: i32) -> bool {
+        if !self.recorder.enabled() {
+            return false;
         }
+        self.object(ino).handles += 1;
+        if !self.recorder.writable_handles
+            || !matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
+        {
+            return false;
+        }
+        let mut row = self.recorder.identify(tid, false).json();
+        let path = self.path(ino);
+        row["kind"] = json!("handle");
+        row["op"] = json!("OPEN_WRITE");
+        row["object_id"] = json!(&*self.object(ino).id);
+        row["fh"] = json!(fh);
+        row["path_status"] = json!(path.as_ref().err().copied().unwrap_or("known"));
+        row["path"] = json!(path.ok());
+        self.recorder.log(row);
+        true
     }
 
-    pub(crate) fn released(&mut self, ino: u64) {
+    pub(crate) fn released(&mut self, ino: u64, fh: u64, tracked: bool) {
         if let Some(obj) = self.objects.get_mut(&ino) {
+            if tracked {
+                self.recorder
+                    .log(json!({"kind":"handle", "op":"RELEASE_WRITE",
+                    "object_id":&*obj.id, "fh":fh}));
+            }
             obj.handles = obj.handles.saturating_sub(1);
             if obj.handles == 0 && obj.names.is_empty() {
                 self.objects.remove(&ino);

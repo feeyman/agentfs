@@ -286,6 +286,10 @@ pub enum Command {
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "no_events")]
         cached_events: bool,
+        /// Record writable handles for advisory conflicts queries on Linux FUSE overlays
+        #[cfg(target_os = "linux")]
+        #[arg(long, value_parser = ["warn"], conflicts_with = "no_events")]
+        conflicts: Option<String>,
         /// Agent ID or database path
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]
         id_or_path: String,
@@ -320,6 +324,10 @@ pub enum Command {
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "no_events")]
         cached_events: bool,
+        /// Record writable handles for advisory conflicts queries on Linux FUSE overlays
+        #[cfg(target_os = "linux")]
+        #[arg(long, value_parser = ["warn"], conflicts_with = "no_events")]
+        conflicts: Option<String>,
         /// Agent ID or database path (if omitted, lists current mounts)
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]
         id_or_path: Option<String>,

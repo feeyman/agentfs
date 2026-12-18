@@ -523,6 +523,7 @@ fn history(
 }
 
 struct Selection {
+    writable_handles: bool,
     sid: String,
     mode: Value,
     dir: PathBuf,
@@ -559,6 +560,7 @@ impl History {
             "No active session to follow. Retry without --watch"
         );
         Ok(Selection {
+            writable_handles: meta["writable_handles"] == true,
             sid,
             mode,
             dir,
@@ -644,6 +646,7 @@ pub fn events(opts: EventArgs) -> Result<()> {
         mode,
         dir,
         mut live_info,
+        ..
     } = history.select(opts.session.clone(), opts.watch)?;
     let id = history.id;
     let filter = format!(

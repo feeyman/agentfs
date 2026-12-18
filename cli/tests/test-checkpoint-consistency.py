@@ -103,9 +103,9 @@ def expect_busy(db, root, reason):
 
 
 @contextmanager
-def mounted(exe, db, mount, kill=False, legacy=False):
+def mounted(exe, db, mount, kill=False, legacy=False, options=()):
     record = Path(f"/tmp/agentfs-workspaces-{os.geteuid()}/{key(db)}.json")
-    p = sp.Popen([exe, "mount", "-f", db, mount])
+    p = sp.Popen([exe, "mount", "-f", *options, db, mount])
     try:
         for _ in range(500):
             assert p.poll() is None, p.returncode

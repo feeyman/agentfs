@@ -97,6 +97,7 @@ pub struct FuseMountOptions {
 struct OpenFile {
     /// The file handle from the filesystem layer.
     file: BoxedFile,
+    tracked: bool,
 }
 
 const MAX_BATCH: usize = 8;
@@ -971,7 +972,7 @@ impl Filesystem for AgentFSFuse {
         name: &OsStr,
         mode: u32,
         _umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: ReplyCreate,
     ) {
         let event = self.events.entry(req.pid(), "CREATE", parent, name, None);
@@ -1004,10 +1005,11 @@ impl Filesystem for AgentFSFuse {
 
                 let fh = self.alloc_fh();
                 file.pin();
-                self.open_files.lock().insert(fh, OpenFile { file });
-
                 self.events.finish(event, Some(attr.ino), Some(fh), 0);
-                self.events.opened(attr.ino);
+                let tracked = self.events.opened(req.pid(), attr.ino, fh, flags);
+                self.open_files
+                    .lock()
+                    .insert(fh, OpenFile { file, tracked });
                 reply.created(&TTL, &attr, 0, fh, 0);
             }
             Err(e) => {
@@ -1227,7 +1229,7 @@ impl Filesystem for AgentFSFuse {
     /// Opens a file for reading or writing.
     ///
     /// Allocates a file handle and opens the file in the filesystem layer.
-    fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+    fn open(&mut self, req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
         tracing::debug!("FUSE::open: ino={}, flags={}", ino, flags);
 
         let fs = self.fs.clone();
@@ -1239,8 +1241,10 @@ impl Filesystem for AgentFSFuse {
             Ok(file) => {
                 let fh = self.alloc_fh();
                 file.pin();
-                self.open_files.lock().insert(fh, OpenFile { file });
-                self.events.opened(ino);
+                let tracked = self.events.opened(req.pid(), ino, fh, flags);
+                self.open_files
+                    .lock()
+                    .insert(fh, OpenFile { file, tracked });
                 reply.opened(fh, 0);
             }
             Err(e) => reply.error(error_to_errno(&e)),
@@ -1415,7 +1419,6 @@ impl Filesystem for AgentFSFuse {
         reply: ReplyEmpty,
     ) {
         tracing::debug!("FUSE::release: fh={}", fh);
-        self.events.released(_ino);
         let released = {
             let mut files = self.open_files.lock();
             let handle = files.remove(&fh);
@@ -1425,6 +1428,7 @@ impl Filesystem for AgentFSFuse {
             handle
         };
         if let Some(handle) = released {
+            self.events.released(_ino, fh, handle.tracked);
             if let Err(e) = self.runtime.block_on(handle.file.unpin()) {
                 tracing::warn!("Could not release backing inode: {e}");
                 reply.error(error_to_errno(&e));

@@ -30,14 +30,24 @@ pub enum EventMode {
     Off,
 }
 
-impl EventMode {
-    pub fn new(disabled: bool, cached: bool) -> Self {
-        if disabled {
-            Self::Off
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct EventConfig {
+    pub mode: EventMode,
+    pub writable_handles: bool,
+}
+
+impl EventConfig {
+    pub fn new(disabled: bool, cached: bool, writable_handles: bool) -> Self {
+        let mode = if disabled {
+            EventMode::Off
         } else if cached {
-            Self::Cached
+            EventMode::Cached
         } else {
-            Self::Precise
+            EventMode::Precise
+        };
+        Self {
+            mode,
+            writable_handles,
         }
     }
 }

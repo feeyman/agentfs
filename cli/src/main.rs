@@ -180,6 +180,8 @@ fn main() {
             no_events,
             #[cfg(target_os = "linux")]
             cached_events,
+            #[cfg(target_os = "linux")]
+            conflicts,
             id_or_path,
             command,
             args,
@@ -199,8 +201,13 @@ fn main() {
                     command,
                     args,
                     true,
-                    cmd::workspace::EventMode::new(no_events, cached_events),
+                    cmd::workspace::EventConfig::new(no_events, cached_events, conflicts.is_some()),
                 );
+            }
+            #[cfg(target_os = "linux")]
+            if conflicts.is_some() {
+                eprintln!("Error: --conflicts requires a local unencrypted FUSE overlay");
+                std::process::exit(1);
             }
             let rt = get_runtime();
             if let Err(e) = rt.block_on(cmd::exec::handle_exec_command(
@@ -215,6 +222,8 @@ fn main() {
             no_events,
             #[cfg(target_os = "linux")]
             cached_events,
+            #[cfg(target_os = "linux")]
+            conflicts,
             id_or_path,
             mountpoint,
             auto_unmount,
@@ -228,7 +237,11 @@ fn main() {
             (Some(id_or_path), Some(mountpoint)) => {
                 if let Err(e) = cmd::mount(cmd::MountArgs {
                     #[cfg(target_os = "linux")]
-                    event_mode: cmd::workspace::EventMode::new(no_events, cached_events),
+                    event_config: cmd::workspace::EventConfig::new(
+                        no_events,
+                        cached_events,
+                        conflicts.is_some(),
+                    ),
                     id_or_path,
                     mountpoint,
                     auto_unmount,
