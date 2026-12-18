@@ -22,19 +22,41 @@ def cli(*args, error=None, **overrides):
 
 
 def listing(*args):
-    return json.loads(cli("checkpoint", "list", db, "--format", "json", *args))
+    return json.loads(cli("checkpoint", db, "list", "--format", "json", *args))
 
 
 def create(name, source="demo", **kwargs):
-    return cli("checkpoint", "create", source, "--name", name, **kwargs)
+    return cli("checkpoint", source, "create", "--name", name, **kwargs)
 
 
-def verify(*args, **kwargs):
-    return cli("checkpoint", "verify", *args, **kwargs)
+def verify(source, *args, **kwargs):
+    return cli("checkpoint", source, "verify", *args, **kwargs)
 
 
 def source_bytes():
     return db.read_bytes(), wal.read_bytes()
+
+
+def command_order():
+    assert b"<DB_OR_DIRECTORY> <COMMAND>" in cli("checkpoint", "--help")
+    for op in ("create", "list", "verify", "restore", "origin"):
+        assert f"<DB_OR_DIRECTORY> {op}".encode() in cli("checkpoint", "demo", op, "--help")
+    # Use a separate DB so the compatibility check leaves lifecycle fixtures untouched.
+    cli("init", "legacy", "--base", base)
+    cli("checkpoint", "create", "--name", "old", "legacy")
+    old = cli("checkpoint", "list", "legacy", "--format", "json")
+    assert old == cli("checkpoint", "legacy", "list", "--format", "json")
+    directory = json.loads(old)[0]["path"]
+    assert cli("checkpoint", "verify", "legacy", "old") == cli("checkpoint", directory, "verify")
+    assert cli("checkpoint", "verify", directory) == cli("checkpoint", "legacy", "verify", "old")
+    out = root / "legacy copy.db"
+    cli("checkpoint", "restore", "--output", out, directory)
+    assert cli("checkpoint", "origin", out) == cli("checkpoint", out, "origin")
+    cli("checkpoint", "restore", "legacy", "old", "--output", root / "legacy2.db")
+    cli("init", "list", "--base", base)
+    cli("checkpoint", "list", "create", "--name", "verify")
+    cli("checkpoint", "list", "verify", "verify")
+    print("PASS target-first checkpoint help, legacy CLI and action names as IDs")
 
 
 def lifecycle():
@@ -137,8 +159,8 @@ with open("data", "wb", buffering=0) as f:
     print("PASS BASE drift, corrupt delta/manifest, versions, missing source, hidden staging")
 
 
-def restore(output, *args, **kwargs):
-    return cli("checkpoint", "restore", *args, "--output", output, **kwargs)
+def restore(output, source, *args, **kwargs):
+    return cli("checkpoint", source, "restore", *args, "--output", output, **kwargs)
 
 
 def recover():
@@ -178,19 +200,19 @@ def recover():
     restore("./restored.db", "demo", "before")
     assert out.stat().st_mode & 0o777 == 0o600
     assert out.read_bytes() == checked["delta.db"] and not Path(str(out) + "-wal").exists()
-    origin = json.loads(cli("checkpoint", "origin", out))
+    origin = json.loads(cli("checkpoint", out, "origin"))
     assert origin["source_workspace_id"] == meta["workspace_id"]
     assert origin["workspace_id"] != meta["workspace_id"]
     assert origin["checkpoint_id"] == meta["id"] and origin["checkpoint_name"] == "before"
     assert origin["delta_sha256"] == meta["delta"]["sha256"]
-    assert not json.loads(cli("checkpoint", "list", out, "--format", "json"))
+    assert not json.loads(cli("checkpoint", out, "list", "--format", "json"))
     cli("diff", "--stat", out)
     cli("exec", out, "sh", "-ec", "test ! -e removed; test ! -e mistake; echo new > fork")
     assert cli("fs", out, "cat", "/data") == b"".join(i.to_bytes(4, "little") for i in range(500))
-    assert json.loads(cli("checkpoint", "origin", out)) == origin
+    assert json.loads(cli("checkpoint", out, "origin")) == origin
     assert source_bytes() == damaged
     cli("exec", db, "sh", "-ec", "test ! -e data; test ! -e fork; grep -qx wrong mistake")
-    cli("checkpoint", "origin", db, error="No readable checkpoint origin")
+    cli("checkpoint", db, "origin", error="No readable checkpoint origin")
 
     # The source pair is completely absent, and its original path stays reserved.
     hidden = root / "hidden"
@@ -203,7 +225,7 @@ def recover():
         other = root / "另一个工作区.db"
         restore(other, point)
         assert other.read_bytes() == checked["delta.db"]
-        other_origin = json.loads(cli("checkpoint", "origin", other))
+        other_origin = json.loads(cli("checkpoint", other, "origin"))
         assert other_origin["checkpoint_id"] == origin["checkpoint_id"]
         assert other_origin["workspace_id"] != origin["workspace_id"]
     finally:
@@ -218,7 +240,7 @@ def restore_races():
     # Competing attempts must publish exactly one verified DB.
     point = Path(listing()[0]["path"])
     dest = root / "race.db"
-    args = [exe, "checkpoint", "restore", point, "--output", dest]
+    args = [exe, "checkpoint", point, "restore", "--output", dest]
     with sp.Popen(args, env=env, stdout=sp.PIPE, stderr=sp.PIPE) as p:
         second = sp.run(args, env=env, capture_output=True, timeout=20)
         _, err = p.communicate(timeout=20)
@@ -245,7 +267,7 @@ def restore_failures():
     ]:
         output = root / "failed.db"
         p = sp.run(["strace", "-e", "trace=" + syscall, "-e", f"inject={syscall}:error={err}",
-                    exe, "checkpoint", "restore", point, "--output", output],
+                    exe, "checkpoint", point, "restore", "--output", output],
                    env=env, cwd=root, capture_output=True, timeout=30)
         assert p.returncode == 1 and message in p.stderr and b"INJECTED" in p.stderr, p
         assert not output.exists() and source_bytes() == original
@@ -265,7 +287,7 @@ def cramped_filesystem():
     target.mkdir()
     sp.run(["unshare", "--mount", "--propagation", "private", "sh", "-ec", """
         mount -t tmpfs -o size=64k,mode=700 tmpfs "$1"
-        if msg=$("$2" checkpoint restore "$3" --output "$1/out.db" 2>&1); then exit 1; fi
+        if msg=$("$2" checkpoint "$3" restore --output "$1/out.db" 2>&1); then exit 1; fi
         echo "$msg" | grep -F "Insufficient space"
         test -z "$(ls -A "$1")"
         umount "$1"
@@ -294,7 +316,7 @@ def faults():
     store = Path(existing[0]["path"]).parent
     for name in ("interrupt", "drift"):
         old = set(store.iterdir())
-        with sp.Popen([exe, "checkpoint", "create", db, "--name", name],
+        with sp.Popen([exe, "checkpoint", db, "create", "--name", name],
                       cwd=root, env=env, stderr=sp.PIPE) as p:
             try:
                 for _ in range(5000):
@@ -415,6 +437,7 @@ if __name__ == "__main__":
         cli("init", "demo", "--base", base)
         db = root / ".agentfs/demo.db"
         wal = Path(str(db) + "-wal")
+        command_order()
         lifecycle()
         faults()
         recover()

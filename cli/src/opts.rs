@@ -263,8 +263,16 @@ pub enum Command {
     },
     /// Save and verify offline checkpoints of a local overlay.
     #[cfg(target_os = "linux")]
-    #[command(subcommand)]
-    Checkpoint(crate::cmd::checkpoint::Command),
+    #[command(
+        after_help = "Examples:\n  agentfs checkpoint demo list --format json\n  agentfs checkpoint demo verify before-refactor\n  agentfs checkpoint ./snapshot restore --output recovered.db"
+    )]
+    Checkpoint {
+        /// Agent ID, database path, or a checkpoint directory for verify and restore
+        #[arg(add = ArgValueCompleter::new(id_or_path_completer))]
+        db_or_directory: String,
+        #[command(subcommand)]
+        command: crate::cmd::checkpoint::Command,
+    },
     /// Preview, activate or roll back session write grants.
     #[cfg(target_os = "linux")]
     Policy(crate::cmd::workspace::events::policy::PolicyArgs),

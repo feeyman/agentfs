@@ -22,13 +22,11 @@ const VERSION: u64 = 1;
 pub enum Command {
     /// Save an offline overlay after all members have exited.
     Create {
-        db: String,
         #[arg(long)]
         name: String,
     },
     /// List checkpoints and check their file digests without opening the source DB.
     List {
-        db: String,
         #[arg(long, default_value="table",value_parser=["table","json"])]
         format: String,
         /// Skip hashing the delta files.
@@ -36,22 +34,59 @@ pub enum Command {
         quick: bool,
     },
     /// Check the manifest, database and BASE. Omit NAME to supply a checkpoint directory.
-    Verify(Input),
+    Verify {
+        /// Checkpoint name. Omit when the target is a checkpoint directory.
+        name: Option<String>,
+    },
     /// Restore to a new local DB without replacing the source or an existing file.
     Restore {
-        #[command(flatten)]
-        input: Input,
+        /// Checkpoint name. Omit when the target is a checkpoint directory.
+        name: Option<String>,
         /// New DB path in an existing directory outside BASE and the checkpoint.
         #[arg(long)]
         output: PathBuf,
     },
     /// Print the restored workspace's origin as JSON.
-    Origin { db: String },
+    Origin,
 }
 
-#[derive(Debug, clap::Args)]
-pub struct Input {
-    /// Agent ID or DB path with NAME, or a checkpoint directory alone.
+// Fix9 and Fix10 put the target inside each action. Reuse the canonical
+// option definitions, including support for flags before the old target.
+pub fn parse_compat(args: &[std::ffi::OsString]) -> Option<(String, Command)> {
+    use clap::{FromArgMatches, Subcommand};
+    if !Command::has_subcommand(args.first()?.to_str()?) {
+        return None;
+    }
+    let parser =
+        Command::augment_subcommands(clap::Command::new("agentfs checkpoint").no_binary_name(true))
+            .mut_subcommands(|mut action| {
+                if matches!(action.get_name(), "verify" | "restore") {
+                    action = action.mut_arg("name", |name| name.index(2));
+                }
+                action.arg(clap::Arg::new("target").index(1).required(true))
+            });
+    // Clap treats an ID like "list" as an action before consuming the
+    // required positional. Prefer target-first if both tokens are actions.
+    let parse = |parser: clap::Command, args: &[std::ffi::OsString]| {
+        let matches = parser.try_get_matches_from(args).ok()?;
+        let target = matches.subcommand()?.1.get_one::<String>("target")?.clone();
+        Some((target, Command::from_arg_matches(&matches).ok()?))
+    };
+    if args
+        .get(1)
+        .and_then(|a| a.to_str())
+        .is_some_and(Command::has_subcommand)
+    {
+        let mut swapped = args.to_owned();
+        swapped.swap(0, 1);
+        if let Some(result) = parse(parser.clone(), &swapped) {
+            return Some(result);
+        }
+    }
+    parse(parser, args)
+}
+
+struct Input {
     db_or_directory: String,
     name: Option<String>,
 }
@@ -334,13 +369,26 @@ fn list(db: &str, format: &str, quick: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(command: Command) -> Result<()> {
+pub async fn run(db: String, command: Command) -> Result<()> {
     match command {
-        Command::Create { db, name } => create(&db, &name).await,
-        Command::List { db, format, quick } => list(&db, &format, quick),
-        Command::Restore { input, output } => restore::restore(input, &output).await,
-        Command::Origin { db } => restore::origin(&db),
-        Command::Verify(input) => {
+        Command::Create { name } => create(&db, &name).await,
+        Command::List { format, quick } => list(&db, &format, quick),
+        Command::Restore { name, output } => {
+            restore::restore(
+                Input {
+                    db_or_directory: db,
+                    name,
+                },
+                &output,
+            )
+            .await
+        }
+        Command::Origin => restore::origin(&db),
+        Command::Verify { name } => {
+            let input = Input {
+                db_or_directory: db,
+                name,
+            };
             let (dir, meta) = input.load()?;
             verify_database(&dir, &meta).await?;
             meta.check_base()?;

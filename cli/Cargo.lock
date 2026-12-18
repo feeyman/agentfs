@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs"
-version = "0.6.4-pr349-cf78732-fix10"
+version = "0.6.4-pr349-cf78732-fix10.1"
 dependencies = [
  "aegis",
  "agentfs-sandbox",

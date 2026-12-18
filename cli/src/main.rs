@@ -36,7 +36,24 @@ fn main() {
     reset_sigpipe();
 
     CompleteEnv::with_factory(Args::command).complete();
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|error| {
+        // Limit compatibility parsing to top-level checkpoint invocations.
+        #[cfg(target_os = "linux")]
+        if error.use_stderr()
+            && std::env::args_os().nth(1).as_deref() == Some("checkpoint".as_ref())
+        {
+            let tail = std::env::args_os().skip(2).collect::<Vec<_>>();
+            if let Some((db_or_directory, command)) = cmd::checkpoint::parse_compat(&tail) {
+                return Args {
+                    command: Command::Checkpoint {
+                        db_or_directory,
+                        command,
+                    },
+                };
+            }
+        }
+        error.exit()
+    });
 
     match args.command {
         Command::Init {
@@ -147,8 +164,11 @@ fn main() {
             cmd::workspace::launch(id_or_path, name, command, args, false, Default::default());
         }
         #[cfg(target_os = "linux")]
-        Command::Checkpoint(options) => {
-            if let Err(e) = get_runtime().block_on(cmd::checkpoint::run(options)) {
+        Command::Checkpoint {
+            db_or_directory,
+            command,
+        } => {
+            if let Err(e) = get_runtime().block_on(cmd::checkpoint::run(db_or_directory, command)) {
                 eprintln!("Error: {e:#}");
                 std::process::exit(1);
             }
