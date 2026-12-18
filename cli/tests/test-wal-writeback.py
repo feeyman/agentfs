@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -70,7 +71,12 @@ with open("data", "wb", buffering=0) as f:
                 raise
         assert p.returncode == 0 and not mount.is_mount(), err
         if enabled and not mode:
-            assert "wal hints 10 disabled false" in err or "wal hints 0 disabled true" in err, err
+            match = re.search(r"wal hints (\d+) disabled (true|false) merged (\d+)", err)
+            assert match, err
+            if match[2] == "false":
+                assert int(match[1]) > 0 and int(match[1]) + int(match[3]) == 12, err
+            else:
+                assert int(match[1]) + int(match[3]) <= 12, err
         else:
             assert "wal hints" not in err, err
         assert cli("fs", "demo", "cat", "/data") == b"".join(bytes([i])*4096 for i in range(241))

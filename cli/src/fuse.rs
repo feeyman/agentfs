@@ -155,14 +155,23 @@ struct PendingWrite {
 
 // Start writeback of dirty WAL pages ahead of Turso's periodic header
 // sync. This hint never replaces a transaction, sync or FUSE reply.
-const WAL_HINT_INTERVAL: usize = 24;
+const WAL_HINT_INTERVAL: usize = 20;
 const WAL_HINT_BYTES: i64 = 8 * 1024 * 1024;
 
-pub(crate) struct WalHint {
-    file: std::fs::File,
-    count: usize,
-    disabled: bool,
+#[derive(Default, Debug, PartialEq)]
+struct WalStats {
     submitted: u64,
+    disabled: bool,
+}
+
+pub(crate) struct WalHint {
+    // Even a failed spawn or early worker exit must keep this descriptor
+    // alive until after the database handles, to preserve POSIX locks.
+    _file: Arc<std::fs::File>,
+    count: usize,
+    tx: Option<std::sync::mpsc::SyncSender<()>>,
+    worker: Option<std::thread::JoinHandle<WalStats>>,
+    merged: u64,
 }
 
 impl WalHint {
@@ -186,44 +195,104 @@ impl WalHint {
         if !file.metadata().ok()?.is_file() {
             return None;
         }
-        Some(Self {
-            file,
+        Some(Self::start(file, |wal| {
+            use std::os::fd::AsRawFd;
+            // Bound the work even when a long-lived reader prevents WAL
+            // recycling. The kernel may still stall this worker on busy disks.
+            // SAFETY: the worker holds the file throughout this pointer-free call.
+            let rc = unsafe {
+                libc::sync_file_range(
+                    wal.as_raw_fd(),
+                    0,
+                    WAL_HINT_BYTES,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                )
+            };
+            if rc != 0 {
+                tracing::debug!(
+                    "WAL writeback hint disabled: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            rc == 0
+        }))
+    }
+
+    fn start(
+        file: std::fs::File,
+        mut hint: impl FnMut(&std::fs::File) -> bool + Send + 'static,
+    ) -> Self {
+        let file = Arc::new(file);
+        let wal = file.clone();
+        // Every hint covers the same range. Keep at most one queued
+        // behind the active call. No data or event records cross this queue.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("agentfs-wal".into())
+            .spawn(move || {
+                let mut stats = WalStats::default();
+                while rx.recv().is_ok() {
+                    if !hint(&wal) {
+                        stats.disabled = true;
+                        break;
+                    }
+                    stats.submitted += 1;
+                }
+                stats
+            });
+        Self::attach(file, tx, worker)
+    }
+
+    fn attach(
+        file: Arc<std::fs::File>,
+        tx: std::sync::mpsc::SyncSender<()>,
+        worker: std::io::Result<std::thread::JoinHandle<WalStats>>,
+    ) -> Self {
+        let worker = worker
+            .inspect_err(|err| tracing::debug!("WAL worker unavailable: {err}"))
+            .ok();
+        Self {
+            _file: file,
             count: 0,
-            disabled: false,
-            submitted: 0,
-        })
+            tx: worker.is_some().then_some(tx),
+            worker,
+            merged: 0,
+        }
     }
 
     fn committed(&mut self) {
-        use std::os::fd::AsRawFd;
-        if self.disabled {
+        use std::sync::mpsc::TrySendError;
+        let Some(tx) = &self.tx else {
             return;
-        }
+        };
         self.count += 1;
         if self.count < WAL_HINT_INTERVAL {
             return;
         }
         self.count = 0;
-        // The common 1000-frame WAL fits here. Bound work if a reader
-        // prevents recycling. No WAIT flags and no changes to sync policy.
-        // SAFETY: the borrowed file lives across this pointer-free call.
-        let rc = unsafe {
-            libc::sync_file_range(
-                self.file.as_raw_fd(),
-                0,
-                WAL_HINT_BYTES,
-                libc::SYNC_FILE_RANGE_WRITE,
-            )
-        };
-        if rc == 0 {
-            self.submitted += 1;
-        } else {
-            self.disabled = true;
-            tracing::debug!(
-                "WAL writeback hint disabled: {}",
-                std::io::Error::last_os_error()
-            );
+        match tx.try_send(()) {
+            Ok(()) => (),
+            Err(TrySendError::Full(())) => self.merged += 1,
+            Err(TrySendError::Disconnected(())) => self.tx = None,
         }
+    }
+
+    fn stop(&mut self) -> WalStats {
+        // Disconnect before joining so queued work drains and recv exits.
+        self.tx.take();
+        self.worker
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or(WalStats {
+                submitted: 0,
+                disabled: true,
+            })
+    }
+}
+
+impl Drop for WalHint {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -314,8 +383,12 @@ impl Filesystem for AgentFSFuse {
     fn destroy(&mut self) {
         if let Some(counts) = self.counts {
             eprintln!("batch counts {counts:?}");
-            if let Some(wal) = &self.wal {
-                eprintln!("wal hints {} disabled {}", wal.submitted, wal.disabled);
+            if let Some(wal) = &mut self.wal {
+                let stats = wal.stop();
+                eprintln!(
+                    "wal hints {} disabled {} merged {}",
+                    stats.submitted, stats.disabled, wal.merged
+                );
             }
         }
     }
@@ -1613,21 +1686,72 @@ mod batch_tests {
     }
 
     #[test]
-    fn wal_hint_stops_after_unsupported_fd() {
-        let mut hint = WalHint {
-            file: std::fs::File::open("/dev/null").unwrap(),
-            count: 0,
-            disabled: false,
-            submitted: 0,
-        };
+    fn wal_worker_failure_preserves_descriptor() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let weak = Arc::downgrade(&file);
+        let mut hint = WalHint::attach(file, tx, Err(std::io::ErrorKind::WouldBlock.into()));
+        assert!(hint.tx.is_none());
+        hint.committed();
+        assert_eq!(hint.count, 0);
+        assert!(hint.stop().disabled);
+        assert!(weak.upgrade().is_some());
+        drop(hint);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn wal_worker_stops_at_first_error() {
+        let mut hint = WalHint::start(tempfile::tempfile().unwrap(), |_| false);
         for _ in 1..WAL_HINT_INTERVAL {
             hint.committed();
         }
-        assert!(!hint.disabled);
+        assert_eq!(hint.count, WAL_HINT_INTERVAL - 1);
         hint.committed();
-        assert!(hint.disabled);
-        hint.committed();
-        assert_eq!((hint.count, hint.submitted), (0, 0));
+        assert_eq!(
+            hint.stop(),
+            WalStats {
+                submitted: 0,
+                disabled: true
+            }
+        );
+        assert!(hint.tx.is_none());
+        assert!(hint.worker.is_none());
+    }
+
+    #[test]
+    fn slow_wal_worker_coalesces_and_drains_on_shutdown() {
+        use std::sync::mpsc::channel;
+        let (started, ready) = channel();
+        let (release, blocked) = channel();
+        let mut first = true;
+        let mut hint = WalHint::start(tempfile::tempfile().unwrap(), move |_| {
+            if first {
+                first = false;
+                started.send(std::thread::current().id()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            true
+        });
+        for _ in 0..WAL_HINT_INTERVAL {
+            hint.committed();
+        }
+        assert_ne!(
+            ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+            std::thread::current().id()
+        );
+        for _ in 0..WAL_HINT_INTERVAL * 10 {
+            hint.committed();
+        }
+        assert_eq!(hint.merged, 9);
+        release.send(()).unwrap();
+        assert_eq!(
+            hint.stop(),
+            WalStats {
+                submitted: 2,
+                disabled: false
+            }
+        );
     }
 
     #[test]
