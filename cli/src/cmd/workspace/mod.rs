@@ -34,10 +34,11 @@ pub enum EventMode {
 pub struct EventConfig {
     pub mode: EventMode,
     pub writable_handles: bool,
+    pub enforce: bool,
 }
 
 impl EventConfig {
-    pub fn new(disabled: bool, cached: bool, writable_handles: bool) -> Self {
+    pub fn new(disabled: bool, cached: bool, conflicts: Option<&str>) -> Self {
         let mode = if disabled {
             EventMode::Off
         } else if cached {
@@ -47,7 +48,8 @@ impl EventConfig {
         };
         Self {
             mode,
-            writable_handles,
+            writable_handles: conflicts.is_some(),
+            enforce: conflicts == Some("enforce"),
         }
     }
 }
@@ -152,6 +154,8 @@ struct Request {
     identity: Identity,
     #[serde(default)]
     events: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<events::policy::Command>,
     // None is a read-only list request.
     name: Option<String>,
 }
@@ -161,6 +165,7 @@ enum Response {
     Ready(Session),
     Agents(Vec<Member>),
     Events(serde_json::Value),
+    Policy(serde_json::Value),
     Error(String),
 }
 

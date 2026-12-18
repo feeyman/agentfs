@@ -155,6 +155,7 @@ struct PendingWrite {
     data: Vec<u8>,
     event: Option<crate::cmd::workspace::events::WriteEvent>,
     reply: ReplyWrite,
+    _permit: Option<crate::cmd::workspace::events::policy::Permit>,
 }
 
 // Start writeback of dirty WAL pages ahead of Turso's periodic header
@@ -324,6 +325,19 @@ struct AgentFSFuse {
     wal: Option<WalHint>,
 }
 
+// Keep the permit until the mutation finishes, even on early returns.
+macro_rules! authorize {
+    ($check:expr, $reply:expr) => {
+        match $check {
+            Ok(permit) => permit,
+            Err(()) => {
+                $reply.error(libc::EACCES);
+                return;
+            }
+        }
+    };
+}
+
 impl Filesystem for AgentFSFuse {
     fn batch_writes(&self) -> bool {
         self.writers.remaining > 0
@@ -459,6 +473,8 @@ impl Filesystem for AgentFSFuse {
             Ok(Some(stats)) => {
                 let attr = fillattr(&stats);
                 self.events.remember(parent, name, attr.ino);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
                 reply.entry(&TTL, &attr, 0);
             }
             Ok(None) => reply.error(libc::ENOENT),
@@ -535,6 +551,18 @@ impl Filesystem for AgentFSFuse {
             size
         );
 
+        let _permit = authorize!(
+            self.events.allow_inode(
+                req.pid(),
+                ino,
+                if size.is_some() {
+                    "TRUNCATE"
+                } else {
+                    "SETATTR"
+                }
+            ),
+            reply
+        );
         // Handle chmod
         if let Some(new_mode) = mode {
             let fs = self.fs.clone();
@@ -806,6 +834,8 @@ impl Filesystem for AgentFSFuse {
             if offset <= offset_counter {
                 let attr = fillattr(&entry.stats);
                 self.events.remember(ino, entry.name.as_ref(), attr.ino);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
 
                 if reply.add(
                     entry.stats.ino as u64,
@@ -840,6 +870,7 @@ impl Filesystem for AgentFSFuse {
         reply: ReplyEntry,
     ) {
         let event = self.events.entry(req.pid(), "MKNOD", parent, name, None);
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!(
             "FUSE::mknod: parent={}, name={:?}, mode={:o}, rdev={}",
             parent,
@@ -867,6 +898,8 @@ impl Filesystem for AgentFSFuse {
             Ok(stats) => {
                 let attr = fillattr(&stats);
                 self.events.finish(event, Some(attr.ino), None, 0);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
@@ -890,6 +923,7 @@ impl Filesystem for AgentFSFuse {
         reply: ReplyEntry,
     ) {
         let event = self.events.entry(req.pid(), "MKDIR", parent, name, None);
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!(
             "FUSE::mkdir: parent={}, name={:?}, mode={:o}",
             parent,
@@ -915,6 +949,8 @@ impl Filesystem for AgentFSFuse {
             Ok(stats) => {
                 let attr = fillattr(&stats);
                 self.events.finish(event, Some(attr.ino), None, 0);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
@@ -930,6 +966,7 @@ impl Filesystem for AgentFSFuse {
     /// Returns `ENOTDIR` if not a directory, `ENOTEMPTY` if not empty.
     fn rmdir(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let event = self.events.entry(req.pid(), "RMDIR", parent, name, None);
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!("FUSE::rmdir: parent={}, name={:?}", parent, name);
 
         let Some(name_str) = name.to_str() else {
@@ -976,6 +1013,7 @@ impl Filesystem for AgentFSFuse {
         reply: ReplyCreate,
     ) {
         let event = self.events.entry(req.pid(), "CREATE", parent, name, None);
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!(
             "FUSE::create: parent={}, name={:?}, mode={:o}",
             parent,
@@ -1006,11 +1044,13 @@ impl Filesystem for AgentFSFuse {
                 let fh = self.alloc_fh();
                 file.pin();
                 self.events.finish(event, Some(attr.ino), Some(fh), 0);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
                 let tracked = self.events.opened(req.pid(), attr.ino, fh, flags);
                 self.open_files
                     .lock()
                     .insert(fh, OpenFile { file, tracked });
-                reply.created(&TTL, &attr, 0, fh, 0);
+                reply.created(&TTL, &attr, 0, fh, self.open_flags(flags));
             }
             Err(e) => {
                 self.events.finish(event, None, None, error_to_errno(&e));
@@ -1033,6 +1073,7 @@ impl Filesystem for AgentFSFuse {
         let event = self
             .events
             .entry(req.pid(), "SYMLINK", parent, link_name, None);
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!(
             "FUSE::symlink: parent={}, link_name={:?}, target={:?}",
             parent,
@@ -1066,6 +1107,8 @@ impl Filesystem for AgentFSFuse {
             Ok(stats) => {
                 let attr = fillattr(&stats);
                 self.events.finish(event, Some(attr.ino), None, 0);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
@@ -1090,6 +1133,7 @@ impl Filesystem for AgentFSFuse {
         let event = self
             .events
             .entry(req.pid(), "LINK", newparent, newname, None);
+        let _permit = authorize!(self.events.allow_entry(&event, Some(ino)), reply);
         tracing::debug!(
             "FUSE::link: ino={}, newparent={}, newname={:?}",
             ino,
@@ -1113,6 +1157,8 @@ impl Filesystem for AgentFSFuse {
             Ok(stats) => {
                 let attr = fillattr(&stats);
                 self.events.finish(event, Some(attr.ino), None, 0);
+                self.events
+                    .note_links(attr.ino, attr.nlink, attr.kind == FileType::Directory);
                 reply.entry(&TTL, &attr, 0);
             }
             Err(e) => {
@@ -1127,6 +1173,7 @@ impl Filesystem for AgentFSFuse {
     /// Gets the file's inode before removal to clean up the path cache.
     fn unlink(&mut self, req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let event = self.events.entry(req.pid(), "UNLINK", parent, name, None);
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!("FUSE::unlink: parent={}, name={:?}", parent, name);
 
         let Some(name_str) = name.to_str() else {
@@ -1174,6 +1221,7 @@ impl Filesystem for AgentFSFuse {
             name,
             Some((newparent, newname)),
         );
+        let _permit = authorize!(self.events.allow_entry(&event, None), reply);
         tracing::debug!(
             "FUSE::rename: parent={}, name={:?}, newparent={}, newname={:?}",
             parent,
@@ -1230,6 +1278,11 @@ impl Filesystem for AgentFSFuse {
     ///
     /// Allocates a file handle and opens the file in the filesystem layer.
     fn open(&mut self, req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        let _permit = if flags & (libc::O_ACCMODE | libc::O_TRUNC) != 0 {
+            authorize!(self.events.allow_inode(req.pid(), ino, "OPEN_WRITE"), reply)
+        } else {
+            None
+        };
         tracing::debug!("FUSE::open: ino={}, flags={}", ino, flags);
 
         let fs = self.fs.clone();
@@ -1245,7 +1298,7 @@ impl Filesystem for AgentFSFuse {
                 self.open_files
                     .lock()
                     .insert(fh, OpenFile { file, tracked });
-                reply.opened(fh, 0);
+                reply.opened(fh, self.open_flags(flags));
             }
             Err(e) => reply.error(error_to_errno(&e)),
         }
@@ -1299,6 +1352,7 @@ impl Filesystem for AgentFSFuse {
         let event = self
             .events
             .write(req.pid(), ino, fh, offset, data.len(), write_flags);
+        let permit = authorize!(self.events.allow_write(&event), reply);
         tracing::debug!(
             "FUSE::write: fh={}, offset={}, data_len={}",
             fh,
@@ -1332,6 +1386,7 @@ impl Filesystem for AgentFSFuse {
                 self.deadline = Some(std::time::Instant::now() + BATCH_GRACE);
             }
             self.pending.push(PendingWrite {
+                _permit: permit,
                 file,
                 offset: offset as u64,
                 data: owned,
@@ -1531,6 +1586,15 @@ impl AgentFSFuse {
             buffers: Default::default(),
             writers: Writers::default(),
             counts: None,
+        }
+    }
+
+    // Prevent delayed shared mmap writes from bypassing checks on live handles.
+    fn open_flags(&self, flags: i32) -> u32 {
+        if self.events.recorder.policy.is_some() && flags & libc::O_ACCMODE != 0 {
+            crate::fuser::consts::FOPEN_DIRECT_IO
+        } else {
+            0
         }
     }
 

@@ -140,6 +140,7 @@ impl Journal {
         let mut meta = json!({"version":1,"workspace_id":id,"session_id":session,"db":db,"base":base,"event_mode":config.mode,"started_at":now()});
         if config.writable_handles {
             meta["writable_handles"] = json!(true);
+            meta["conflicts"] = json!(if config.enforce { "enforce" } else { "warn" });
         }
         publish(&dir, "session.json", &meta)?;
         let (tx, rx) = mpsc::sync_channel::<Queued>(8192);

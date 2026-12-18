@@ -154,6 +154,13 @@ fn main() {
             }
         }
         #[cfg(target_os = "linux")]
+        Command::Policy(options) => {
+            if let Err(e) = cmd::workspace::events::policy::policy(options) {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(target_os = "linux")]
         Command::Conflicts(options) => {
             if let Err(e) = cmd::workspace::events::conflicts(options) {
                 eprintln!("Error: {e:#}");
@@ -201,7 +208,11 @@ fn main() {
                     command,
                     args,
                     true,
-                    cmd::workspace::EventConfig::new(no_events, cached_events, conflicts.is_some()),
+                    cmd::workspace::EventConfig::new(
+                        no_events,
+                        cached_events,
+                        conflicts.as_deref(),
+                    ),
                 );
             }
             #[cfg(target_os = "linux")]
@@ -240,7 +251,7 @@ fn main() {
                     event_config: cmd::workspace::EventConfig::new(
                         no_events,
                         cached_events,
-                        conflicts.is_some(),
+                        conflicts.as_deref(),
                     ),
                     id_or_path,
                     mountpoint,

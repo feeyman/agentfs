@@ -91,6 +91,14 @@ pub fn mount(args: MountArgs) -> Result<()> {
 /// Mount the agent filesystem using FUSE (Linux only).
 #[cfg(target_os = "linux")]
 pub(super) fn mount_fuse(args: MountArgs, first: Option<super::workspace::First>) -> Result<()> {
+    if args.event_config.enforce {
+        anyhow::ensure!(
+            args.event_config.mode == super::workspace::EventMode::Precise
+                && !args.allow_other
+                && !args.allow_root,
+            "--conflicts enforce requires precise events and a single-user mount"
+        );
+    }
     let opts = AgentFSOptions::resolve(&args.id_or_path)?;
     let fsname = format!(
         "agentfs:{}",

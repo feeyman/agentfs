@@ -339,6 +339,7 @@ async fn members(
             identity: first.identity,
             name: Some(first.name),
             events: false,
+            policy: None,
         };
         check(&request, &session)?;
         tasks.spawn(async { Event::Request(stream, request) });
@@ -353,6 +354,24 @@ async fn members(
         };
         match event {
             Event::Request(mut stream, request) => {
+                if let Some(cmd) = request.policy {
+                    let response = match stream
+                        .peer_cred()
+                        .ok()
+                        .and_then(|peer| peer.pid())
+                        .context("Missing manager PID")
+                        .and_then(|pid| {
+                            recorder.manage(cmd, &session.session_id, &online, pid as u32)
+                        }) {
+                        Ok(data) => Response::Policy(data),
+                        Err(e) => Response::Error(format!("{e:#}")),
+                    };
+                    tasks.spawn(async move {
+                        let _ = send(&mut stream, &response).await;
+                        Event::Done
+                    });
+                    continue;
+                }
                 if request.events {
                     let status = Response::Events(recorder.status());
                     tasks.spawn(async move {

@@ -265,6 +265,9 @@ pub enum Command {
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
     Checkpoint(crate::cmd::checkpoint::Command),
+    /// Preview, activate or roll back session write grants.
+    #[cfg(target_os = "linux")]
+    Policy(crate::cmd::workspace::events::policy::PolicyArgs),
     /// Report possible cross-member overwrites from recorded overlay events.
     #[cfg(target_os = "linux")]
     Conflicts(crate::cmd::workspace::events::ConflictArgs),
@@ -286,9 +289,9 @@ pub enum Command {
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "no_events")]
         cached_events: bool,
-        /// Record writable handles for advisory conflicts queries on Linux FUSE overlays
+        /// Record writable handles or enforce per-member grants (initially read-only)
         #[cfg(target_os = "linux")]
-        #[arg(long, value_parser = ["warn"], conflicts_with = "no_events")]
+        #[arg(long, value_parser = ["warn","enforce"], conflicts_with = "no_events")]
         conflicts: Option<String>,
         /// Agent ID or database path
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]
@@ -324,9 +327,9 @@ pub enum Command {
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "no_events")]
         cached_events: bool,
-        /// Record writable handles for advisory conflicts queries on Linux FUSE overlays
+        /// Record writable handles or enforce per-member grants (initially read-only)
         #[cfg(target_os = "linux")]
-        #[arg(long, value_parser = ["warn"], conflicts_with = "no_events")]
+        #[arg(long, value_parser = ["warn","enforce"], conflicts_with = "no_events")]
         conflicts: Option<String>,
         /// Agent ID or database path (if omitted, lists current mounts)
         #[arg(value_name = "ID_OR_PATH", add = ArgValueCompleter::new(id_or_path_completer))]

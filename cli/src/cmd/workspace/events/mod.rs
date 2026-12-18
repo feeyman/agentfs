@@ -1,4 +1,5 @@
 //! Capture request identity before the operation. Only the writer touches log files.
+pub mod policy;
 mod query;
 mod store;
 use super::*;
@@ -23,6 +24,7 @@ pub(crate) struct Recorder {
     journal: Option<Arc<Journal>>,
     pub(crate) mode: EventMode,
     writable_handles: bool,
+    pub(crate) policy: Option<Arc<policy::Policy>>,
     pub(crate) warning: Option<String>,
     members: Arc<Mutex<HashMap<u32, Arc<RegisteredMember>>>>,
     // Bounded hints only. A cached number is never evidence of membership.
@@ -98,6 +100,7 @@ impl Recorder {
                 journal: Some(Arc::new(log)),
                 mode: config.mode,
                 writable_handles: config.writable_handles,
+                policy: config.enforce.then(Default::default),
                 ..Self::default()
             },
             Err(e) => {
@@ -357,6 +360,7 @@ struct Object {
     id: Arc<str>,
     names: Vec<(u64, String)>,
     handles: usize,
+    links: usize,
 }
 
 #[derive(Default)]
@@ -395,6 +399,7 @@ impl Capture {
         if let Some(ino) = self.entries.remove(key) {
             if let Some(obj) = self.objects.get_mut(&ino) {
                 obj.names.retain(|entry| entry != key);
+                obj.links = obj.links.saturating_sub(1);
                 if obj.names.is_empty() && obj.handles == 0 {
                     self.objects.remove(&ino);
                 }
@@ -607,8 +612,10 @@ impl Capture {
                     if let Some((p, n)) = target {
                         if let Some(ino) = ino {
                             if self.entries.get(&(p, n.clone())) != Some(&ino) {
+                                let links = self.object(ino).links;
                                 self.remember(p, n.as_ref(), ino);
                                 self.unlink(&key);
+                                self.object(ino).links = links;
                             }
                         } else {
                             self.unlink(&(p, n));

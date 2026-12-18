@@ -21,6 +21,15 @@ pub(super) async fn connect(
     name: Option<String>,
     events: bool,
 ) -> Result<UnixStream> {
+    request(identity, name, events, None).await
+}
+
+pub(super) async fn request(
+    identity: Identity,
+    name: Option<String>,
+    events: bool,
+    policy: Option<events::policy::Command>,
+) -> Result<UnixStream> {
     let session: Session =
         serde_json::from_slice(&fs::read(identity.record()?).context(INACTIVE)?)?;
     ensure!(
@@ -48,6 +57,7 @@ pub(super) async fn connect(
             identity,
             session_id: session.session_id,
             events,
+            policy,
             name,
         },
     )
