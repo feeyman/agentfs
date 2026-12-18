@@ -56,7 +56,9 @@ pub struct OverlayFS {
     next_ino: AtomicI64,
     /// Set of whiteout paths (deleted from base)
     whiteouts: RwLock<HashSet<String>>,
-    /// Origin mapping: delta_ino -> base_ino (for copy-up consistency)
+    /// Only use current-session copy-ups. HostFS assigns base inode numbers
+    /// in lookup order, so a persisted number can identify an unrelated
+    /// file or directory after remount, even if the BASE has not changed.
     origin_map: RwLock<HashMap<i64, i64>>,
 }
 
@@ -130,7 +132,6 @@ impl OverlayFS {
         let conn = self.delta.get_connection().await?;
         Self::init_schema(&conn, base_path).await?;
         self.load_whiteouts(&conn).await?;
-        self.load_origins(&conn).await?;
         Ok(())
     }
 
@@ -159,34 +160,11 @@ impl OverlayFS {
         self.load_whiteouts(&conn).await
     }
 
-    /// Load persisted state (whiteouts and origin mappings) from database.
+    /// Load persisted whiteouts from database.
     /// Call this after creating an OverlayFS for an existing database.
     pub async fn load(&self) -> Result<()> {
         let conn = self.delta.get_connection().await?;
         self.load_whiteouts(&conn).await?;
-        self.load_origins(&conn).await?;
-        Ok(())
-    }
-
-    /// Load origin mappings from database
-    async fn load_origins(&self, conn: &Connection) -> Result<()> {
-        let result = conn
-            .query("SELECT delta_ino, base_ino FROM fs_origin", ())
-            .await;
-        if let Ok(mut rows) = result {
-            let mut mappings = Vec::new();
-            while let Some(row) = rows.next().await? {
-                let delta_ino = row.get_value(0).ok().and_then(|v| v.as_integer().copied());
-                let base_ino = row.get_value(1).ok().and_then(|v| v.as_integer().copied());
-                if let (Some(d), Some(b)) = (delta_ino, base_ino) {
-                    mappings.push((d, b));
-                }
-            }
-            let mut origins = self.origin_map.write().unwrap();
-            for (d, b) in mappings {
-                origins.insert(d, b);
-            }
-        }
         Ok(())
     }
 
@@ -656,12 +634,7 @@ impl FileSystem for OverlayFS {
             let ino = self.get_or_create_overlay_ino(Layer::Delta, delta_ino, &path);
             let mut stats = delta_stats;
 
-            // Origin mapping: reuse an existing Base overlay inode for stable
-            // numbering within a session.  After remount the base_ino stored in
-            // the mapping may be stale (the new HostFS has a fresh inode cache),
-            // so only use it when the reverse_map already contains a live entry.
-            // Otherwise keep the Delta overlay inode — the downstream code
-            // already walks base from root when the parent is tagged Delta.
+            // Reuse the live overlay inode for a copy-up in this session.
             if let Some(base_ino) = self.get_origin_ino(stats.ino) {
                 let reverse = self.reverse_map.read().unwrap();
                 if let Some(existing_ino) = reverse.get(&(Layer::Base, base_ino)).copied() {

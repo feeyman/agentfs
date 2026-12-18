@@ -181,6 +181,16 @@ pub(super) async fn inspect(path: &Path, frames: Option<u64>) -> Result<PathBuf>
     let conn = db.connect()?;
     if let Some(expected) = frames {
         for mode in ["FULL", "TRUNCATE"] {
+            if mode == "TRUNCATE" {
+                // Legacy readers reload mount-local HostFS inode numbers.
+                // Discard only this cache on the scratch copy before sealing it.
+                let mut origins = conn.query("SELECT 1 FROM fs_origin LIMIT 1", ()).await?;
+                let has_origins = origins.next().await?.is_some();
+                drop(origins);
+                if has_origins {
+                    conn.execute("DELETE FROM fs_origin", ()).await?;
+                }
+            }
             let mut rows = conn
                 .query(&format!("PRAGMA wal_checkpoint({mode})"), ())
                 .await?;

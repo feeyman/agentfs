@@ -379,6 +379,21 @@ def crash():
     print("PASS interrupted writer, stale claim refused, recovered blocks", len(ack))
 
 
+def remount_order():
+    # HostFS numbers are allocated on first lookup. A copied file's old
+    # number must never replace the new session's first directory inode.
+    (base / "config").mkdir()
+    (base / "config/entry").write_text("child")
+    cli("exec", db, "sh", "-ec", "echo changed > original")
+    script = "test -d config; grep -qx changed original; grep -qx child config/entry"
+    cli("exec", db, "sh", "-ec", script)
+    create("remount")
+    out = root / "remount.db"
+    restore(out, db, "remount")
+    cli("exec", out, "sh", "-ec", script)
+    print("PASS remount and restore with different BASE lookup order")
+
+
 def reset_base():
     if base.exists():
         shutil.rmtree(base)
@@ -407,3 +422,4 @@ if __name__ == "__main__":
         restore_failures()
         cramped_filesystem()
         crash()
+        remount_order()
