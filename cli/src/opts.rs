@@ -261,6 +261,10 @@ pub enum Command {
         #[arg(long, default_value = "table", value_parser = ["table", "json"])]
         format: String,
     },
+    /// Save and verify offline checkpoints of a local overlay.
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Checkpoint(crate::cmd::checkpoint::Command),
     /// Query file activity on a shared Linux overlay mount.
     #[cfg(target_os = "linux")]
     Events(crate::cmd::workspace::events::EventArgs),

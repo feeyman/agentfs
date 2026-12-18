@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod checkpoint;
 pub mod completions;
 #[cfg(target_os = "linux")]
 pub mod content_diff;

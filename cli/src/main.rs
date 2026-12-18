@@ -147,6 +147,13 @@ fn main() {
             cmd::workspace::launch(id_or_path, name, command, args, false, Default::default());
         }
         #[cfg(target_os = "linux")]
+        Command::Checkpoint(options) => {
+            if let Err(e) = get_runtime().block_on(cmd::checkpoint::run(options)) {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(target_os = "linux")]
         Command::Events(options) => {
             if let Err(e) = cmd::workspace::events::events(options) {
                 eprintln!("Error: {e:#}");

@@ -29,6 +29,7 @@ pub(crate) struct First {
 }
 
 pub(crate) struct Claim {
+    offline: bool,
     db: PathBuf,
     identity: Identity,
     record: PathBuf,
@@ -39,6 +40,14 @@ pub(crate) struct Claim {
 
 impl Claim {
     pub(crate) fn acquire(path: &str, first: Option<&First>) -> Result<Self> {
+        Self::reserve(Path::new(path), first, false)
+    }
+
+    pub(crate) fn offline(path: &Path) -> Result<Self> {
+        Self::reserve(path, None, true)
+    }
+
+    fn reserve(path: &Path, first: Option<&First>, offline: bool) -> Result<Self> {
         let db = fs::canonicalize(path)?;
         let identity = Identity::read(&db)?;
         if let Some(first) = first {
@@ -54,6 +63,9 @@ impl Claim {
         ))?;
         // Only a competing mount should suggest join. Keep unrelated bind errors intact.
         let occupied = || {
+            if offline {
+                return anyhow::anyhow!("DB is mounted or starting. Exit all members and unmount normally before checkpointing");
+            }
             let command = first
                 .and_then(|f| shlex::try_quote(&f.name).ok())
                 .unwrap_or_else(|| "COMMAND".into());
@@ -90,6 +102,7 @@ impl Claim {
             if active {
                 return Err(occupied());
             }
+            ensure!(!offline, "Unclean workspace shutdown. Check the mount and reopen with agentfs exec, then exit normally before checkpointing");
             if old.managed && old.mountpoint == directory()?.join(format!("mnt-{}", old.session_id))
             {
                 // A service killed with SIGKILL may leave a disconnected FUSE
@@ -115,10 +128,11 @@ impl Claim {
             }
             fs::remove_file(&record)?;
         }
-        if socket.try_exists()? {
+        if !offline && socket.try_exists()? {
             fs::remove_file(&socket)?;
         }
         Ok(Self {
+            offline,
             db,
             identity,
             record,
@@ -204,6 +218,9 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        if self.offline {
+            return;
+        }
         // The exclusive kernel claim is still held during removal.
         let _ = fs::remove_file(&self.socket);
         let _ = fs::remove_file(&self.record);

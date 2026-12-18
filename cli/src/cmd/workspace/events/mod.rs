@@ -3,7 +3,7 @@ mod query;
 mod store;
 use super::*;
 use parking_lot::Mutex;
-pub(crate) use query::PathAgents;
+pub(crate) use query::{checkpoint_position, PathAgents};
 pub use query::{events, EventArgs};
 use serde_json::{json, Value};
 use std::{
@@ -14,6 +14,7 @@ use std::{
     },
     sync::Arc,
 };
+pub(crate) use store::workspace as workspace_id;
 pub(crate) use store::Journal;
 use uuid::Uuid;
 

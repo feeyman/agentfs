@@ -20,7 +20,7 @@ pub(super) fn root() -> Result<PathBuf> {
 }
 
 // Include creation time so a recycled dev/inode cannot inherit an old history.
-pub(super) fn workspace(path: &Path) -> Result<String> {
+pub(crate) fn workspace(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let meta = path.metadata()?;
     let born = meta

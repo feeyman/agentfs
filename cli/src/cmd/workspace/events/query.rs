@@ -396,35 +396,13 @@ impl PathAgents {
     }
 }
 
-pub fn events(opts: EventArgs) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let (id, active, work) = if let Some(db) = &opts.db {
-        let (path, identity) = client::resolve(db)?;
-        let active = live(identity)?;
-        let id = store::workspace(&path)?;
-        let mut work = store::root()?.join(&id);
-        if let Some((_, info)) = &active {
-            if let Some(location) = info["directory"].as_str() {
-                work = Path::new(location)
-                    .parent()
-                    .context("Invalid event directory")?
-                    .to_owned();
-            } else if !opts.sessions && opts.session.is_none() {
-                bail!("Event recording disabled or unavailable for this mount");
-            }
-        }
-        (id, active, work)
-    } else {
-        let id = opts.workspace_id.clone().context("Missing workspace ID")?;
-        ensure!(
-            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid workspace ID"
-        );
-        let work = store::root()?.join(&id);
-        (id, None, work)
-    };
+fn recorded_sessions(
+    work: &Path,
+    id: &str,
+    active: Option<&(String, Value)>,
+) -> Result<Vec<Value>> {
     let mut sessions = vec![];
-    for entry in fs::read_dir(&work).context("No recorded history for this workspace")? {
+    for entry in fs::read_dir(work).context("No recorded history for this workspace")? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -479,6 +457,51 @@ pub fn events(opts: EventArgs) -> Result<()> {
         sessions.push(meta);
     }
     sessions.sort_by_key(|s| s["started_at"].as_str().unwrap_or_default().to_string());
+    Ok(sessions)
+}
+
+pub(crate) fn checkpoint_position(id: &str) -> Result<Value> {
+    let work = store::root()?.join(id);
+    if !work.try_exists()? {
+        return Ok(json!({"status":"missing"}));
+    }
+    let Some(last) = recorded_sessions(&work, id, None)?.pop() else {
+        return Ok(json!({"status":"missing"}));
+    };
+    let session = last["session_id"].as_str().context("Missing session ID")?;
+    let end = read(&work.join(session).join("end.json")).unwrap_or_default();
+    Ok(json!({"session_id": session, "status": last["status"],
+        "persisted": end["persisted"], "lost": end["lost"]}))
+}
+
+pub fn events(opts: EventArgs) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (id, active, work) = if let Some(db) = &opts.db {
+        let (path, identity) = client::resolve(db)?;
+        let active = live(identity)?;
+        let id = store::workspace(&path)?;
+        let mut work = store::root()?.join(&id);
+        if let Some((_, info)) = &active {
+            if let Some(location) = info["directory"].as_str() {
+                work = Path::new(location)
+                    .parent()
+                    .context("Invalid event directory")?
+                    .to_owned();
+            } else if !opts.sessions && opts.session.is_none() {
+                bail!("Event recording disabled or unavailable for this mount");
+            }
+        }
+        (id, active, work)
+    } else {
+        let id = opts.workspace_id.clone().context("Missing workspace ID")?;
+        ensure!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid workspace ID"
+        );
+        let work = store::root()?.join(&id);
+        (id, None, work)
+    };
+    let sessions = recorded_sessions(&work, &id, active.as_ref())?;
     let json = opts.format == "json";
     if opts.sessions {
         if json {
